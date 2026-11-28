@@ -195,4 +195,4 @@ tests/test_symbolic/test_wick.py::test_average_expand_flag_false_still_handles_a
 tests/test_symbolic/test_wick.py::test_average_of_product_of_independent_pairs PASSED [ 99%]
 tests/test_symbolic/test_wick.py::test_display_contractions_returns_self_and_prints PASSED [100%]
 
-============================= 187 passed in 4.76s ==============================
+============================= 187 passed in 4.43s ==============================
