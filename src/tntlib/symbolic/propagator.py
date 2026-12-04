@@ -1,18 +1,9 @@
-"""Symbolic scalar, vector and matrix propagators and their symmetries.
+"""Geometry-aware symbolic propagators and their registered symmetries.
 
-Gaussian moment evaluation is implemented separately in :mod:`wick`.
-
-Argument conventions
---------------------
-* scalar: ``G(k, t)``
-* vector: ``G(a, k, t)`` (``a`` is the component index)
-* matrix: ``G(i, j, k, t)``
-
-Symmetries are never assumed automatically: register only relations that
-hold for the physical propagator, using the built-in helpers or a custom
-:class:`PropagatorSymmetry`.
+A Propagator is a source/definition. Evaluations return the ordinary TNT
+field wrappers: SymbolicScalar, SymbolicVector, or SymbolicMatrix.
+Symmetry reduction is explicit and is handled by PropagatorSimplifier.
 """
-
 from __future__ import annotations
 
 import keyword
@@ -23,39 +14,28 @@ import sympy as sp
 
 from .expressions import (
     SymbolicExpression,
+    SymbolicScalar,
     SymbolicVector,
     SymbolicMatrix,
-    SymbolicObject,
     unwrap,
+    _ordered_free_symbols,
 )
 
 
-def _sympify_scalar(value):
-    """Convert a scalar-like input to a SymPy scalar expression."""
+def _scalar(value):
     value = unwrap(value)
     if isinstance(value, sp.MatrixBase):
-        raise TypeError("Expected a scalar expression, received a matrix/vector.")
+        raise TypeError("Expected a scalar symbolic argument.")
     result = sp.sympify(value)
     if not isinstance(result, sp.Basic):
         raise TypeError("Expected a scalar SymPy expression.")
     return result
 
 
-def _rewrap_like(original, result):
-    """Preserve the most specific TNT wrapper type after rewriting."""
-    if isinstance(original, SymbolicVector):
-        return SymbolicVector(result, name=original.name)
-    if isinstance(original, SymbolicMatrix):
-        return SymbolicMatrix(result, name=original.name)
-    if isinstance(original, SymbolicExpression):
-        return SymbolicExpression(result, name=original.name)
-    if isinstance(original, SymbolicObject):
-        if isinstance(result, sp.MatrixBase):
-            if result.cols == 1 or result.rows == 1:
-                return SymbolicVector(result, name=original.name)
-            return SymbolicMatrix(result, name=original.name)
-        return SymbolicExpression(result, name=original.name)
-    return result
+def _metadata(arguments, variables=None, parameters=None):
+    if variables is None:
+        variables = _ordered_free_symbols(arguments)
+    return {"variables": variables, "parameters": parameters}
 
 
 def _validate_name(name):
@@ -66,23 +46,52 @@ def _validate_name(name):
     return name
 
 
-def _as_argument_tuple(arguments, label):
-    if isinstance(arguments, (str, bytes)):
-        raise TypeError(f"{label} must be a sequence of symbolic arguments.")
-    try:
-        return tuple(_sympify_scalar(arg) for arg in arguments)
-    except TypeError as exc:
-        raise TypeError(f"{label} must be a sequence of symbolic arguments.") from exc
+def _rewrap_like(original, result):
+    """Preserve wrapper geometry and metadata after symmetry rewriting."""
+    if isinstance(original, SymbolicScalar):
+        return SymbolicScalar(
+            result, name=original.name, variables=original.variables,
+            parameters=original.parameters,
+        )
+    if isinstance(original, SymbolicVector):
+        return SymbolicVector(
+            result, name=original.name, variables=original.variables,
+            parameters=original.parameters,
+        )
+    if isinstance(original, SymbolicMatrix):
+        return SymbolicMatrix(
+            result, name=original.name, variables=original.variables,
+            parameters=original.parameters,
+        )
+    if isinstance(original, SymbolicExpression):
+        return SymbolicExpression(
+            result, name=original.name, variables=original.variables,
+            parameters=original.parameters,
+        )
+    return result
+
+
+class _PropagatorComponent:
+    """Callable handle for one vector or matrix component."""
+
+    def __init__(self, propagator, indices):
+        self.propagator = propagator
+        self.indices = tuple(indices)
+
+    def __call__(self, *arguments):
+        return self.propagator._component_value(self.indices, *arguments)
+
+    def __repr__(self):
+        return f"{self.propagator.name}{self.indices}"
 
 
 class PropagatorSymmetry:
-    """Pattern-based transformation of a propagator call.
+    """Pattern rewrite ``G(target_args) = factor * G(source_args)``.
 
-    Every ``Symbol`` in ``target_args`` is a pattern variable. Repeated
-    pattern symbols must match the same expression. Non-symbol expressions
-    are matched structurally. Use ``canonical=True`` for exchange rules
-    where the replacement should be selected according to SymPy sort order,
-    preventing the reverse exchange from being applied on a later pass.
+    Symbols in ``target_args`` act as pattern variables. The same symbol
+    appearing more than once must match the same expression. ``canonical``
+    is useful for index-exchange rules: it chooses one orientation and avoids
+    endlessly swapping the indices back and forth.
     """
 
     def __init__(
@@ -96,43 +105,28 @@ class PropagatorSymmetry:
         if not isinstance(name, str) or not name:
             raise ValueError("Symmetry name must be a non-empty string.")
         self.name = name
-        self.target_args = _as_argument_tuple(target_args, "target_args")
-        self.source_args = _as_argument_tuple(source_args, "source_args")
-        self.factor = _sympify_scalar(factor)
+        self.target_args = tuple(_scalar(x) for x in target_args)
+        self.source_args = tuple(_scalar(x) for x in source_args)
+        self.factor = _scalar(factor)
+        if len(self.target_args) != len(self.source_args):
+            raise ValueError("target_args and source_args must have equal lengths.")
         if not isinstance(canonical, bool):
             raise TypeError("canonical must be a boolean.")
         self.canonical = canonical
 
-        if len(self.target_args) != len(self.source_args):
-            raise ValueError(
-                "target_args and source_args must have the same length."
-            )
-
     @staticmethod
     def _match(pattern, value, substitutions):
-        pattern = sp.sympify(unwrap(pattern))
-        value = sp.sympify(unwrap(value))
-
         if isinstance(pattern, sp.Symbol):
             if pattern in substitutions:
                 return sp.simplify(substitutions[pattern] - value) == 0
             substitutions[pattern] = value
             return True
-
         if pattern == value:
             return True
-
-        # A compound negative-symbol pattern (for example ``-t``) is
-        # represented as an unevaluated multiplication, whereas a negative
-        # numeric argument such as ``-3`` is an atomic SymPy number. Handle
-        # this narrow case explicitly. Avoid unrestricted algebraic matching:
-        # otherwise ``-k`` would incorrectly match ``+k`` by assigning k -> -k.
+        # Match a simple signed-symbol pattern against a numeric value as well,
+        # e.g. -k against 0 (important for odd/antisymmetric zero modes).
         pattern_symbols = tuple(pattern.free_symbols)
-        if (
-            value.is_number
-            and value.is_negative is True
-            and len(pattern_symbols) == 1
-        ):
+        if value.is_number and len(pattern_symbols) == 1:
             coefficient, remainder = pattern.as_coeff_Mul()
             symbol = pattern_symbols[0]
             if remainder == symbol and coefficient.is_negative is True:
@@ -142,17 +136,13 @@ class PropagatorSymmetry:
                 ) == 0:
                     substitutions[symbol] = candidate
                     return True
-
         if pattern.is_Atom or value.is_Atom:
             return False
         if pattern.func != value.func or len(pattern.args) != len(value.args):
             return False
-
-        # Use a private copy so a failed nested match cannot leave partial
-        # substitutions behind.
         local = dict(substitutions)
-        for pattern_arg, value_arg in zip(pattern.args, value.args):
-            if not PropagatorSymmetry._match(pattern_arg, value_arg, local):
+        for p_arg, v_arg in zip(pattern.args, value.args):
+            if not PropagatorSymmetry._match(p_arg, v_arg, local):
                 return False
         substitutions.update(local)
         return True
@@ -161,125 +151,163 @@ class PropagatorSymmetry:
     def _sort_key(args):
         return tuple(sp.default_sort_key(arg) for arg in args)
 
-    def apply_with_factor(self, propagator_call):
-        """Return ``(factor, transformed_call)`` or ``None`` if unmatched."""
-        if not isinstance(propagator_call, sp.Function):
+    def apply_with_factor(self, call):
+        if not isinstance(call, sp.Function) or len(call.args) != len(self.target_args):
             return None
-        if len(propagator_call.args) != len(self.target_args):
-            return None
-
         substitutions = {}
-        for pattern, value in zip(self.target_args, propagator_call.args):
+        for pattern, value in zip(self.target_args, call.args):
             if not self._match(pattern, value, substitutions):
                 return None
-
-        new_args = tuple(
-            arg.subs(substitutions, simultaneous=True)
-            for arg in self.source_args
-        )
-
-        if self.canonical and self._sort_key(new_args) >= self._sort_key(
-            propagator_call.args
-        ):
+        new_args = tuple(x.subs(substitutions, simultaneous=True)
+                         for x in self.source_args)
+        if (self.canonical and new_args != call.args
+                and self._sort_key(new_args) >= self._sort_key(call.args)):
             return None
+        return self.factor, call.func(*new_args)
 
-        transformed = propagator_call.func(*new_args)
-        return self.factor, transformed
+    def apply(self, call):
+        """Apply this symmetry and return the fully weighted expression.
 
-    def apply(self, propagator_call):
-        """Apply this symmetry, including its multiplicative factor."""
-        result = self.apply_with_factor(propagator_call)
+        Returns ``None`` when the rule does not match. Use
+        :meth:`apply_with_factor` when the factor and transformed call are
+        needed separately.
+        """
+        result = self.apply_with_factor(call)
         if result is None:
             return None
         factor, transformed_call = result
         return factor * transformed_call
 
     def __repr__(self):
-        return (
-            f"PropagatorSymmetry(name={self.name!r}, "
-            f"target_args={self.target_args!r}, "
-            f"source_args={self.source_args!r}, factor={self.factor!r}, "
-            f"canonical={self.canonical!r})"
-        )
+        return (f"PropagatorSymmetry(name={self.name!r}, "
+                f"target_args={self.target_args!r}, source_args={self.source_args!r}, "
+                f"factor={self.factor!r}, canonical={self.canonical!r})")
 
 
 class Propagator:
-    """Define an abstract or explicit scalar-, vector- or matrix propagator.
+    """Define a scalar-, vector-, or matrix-valued propagator.
 
-    Parameters
-    ----------
-    name : str, default ``"G"``
-        Valid identifier used for the SymPy function.
-    matrix : bool, default False
-        Backward-compatible selector for matrix propagators.
-    expression : optional
-        Explicit scalar, vector or square-matrix expression.
-    momentum, time : optional
-        Symbols identifying momentum and time arguments. They enable the
-        corresponding built-in symmetry helpers.
-    kind : {"scalar", "vector", "matrix"}, optional
-        Explicit value type. If omitted, it is inferred from ``expression``
-        or defaults to ``"scalar"``.
-    vector : bool, default False
-        Backward-compatible selector for vector propagators.
+    Abstract propagators:
+        ``G = Propagator("G", kind="scalar")``
+        ``V = Propagator("V", kind="vector", dimension=3)``
+        ``M = Propagator("M", kind="matrix", shape=(3, 3))``
 
-    Notes
-    -----
-    A scalar propagator takes two arguments, a vector propagator three, and
-    a matrix propagator four. Symmetries are opt-in: no physical relation is
-    silently imposed.
+    Calling a propagator evaluates its independent variables and returns the
+    corresponding TNT field wrapper. Component handles are callable:
+    ``V[0](k,t)`` and ``M[0,1](k,t)``.
+
+    ``variables`` records the independent-variable order for explicit
+    expressions. For abstract propagators, any number of evaluation arguments
+    is accepted unless ``variables`` was supplied, in which case the count is
+    checked. ``momentum`` and ``time`` are optional labels used by convenience
+    symmetry methods; they do not impose symmetries.
     """
 
     _KINDS = {"scalar", "vector", "matrix"}
 
     def __init__(
         self,
-        name: str = "G",
-        matrix: bool = False,
+        name="G",
+        matrix=False,
         expression=None,
         momentum=None,
         time=None,
         *,
+        frequency=None,
         kind=None,
-        vector: bool = False,
+        vector=False,
+        dimension=None,
+        shape=None,
+        rows=None,
+        cols=None,
+        variables=None,
+        parameters=None,
     ):
         self.name = _validate_name(name)
         if not isinstance(matrix, bool) or not isinstance(vector, bool):
             raise TypeError("matrix and vector selectors must be booleans.")
         if matrix and vector:
             raise ValueError("Choose only one of matrix=True or vector=True.")
-
-        self.momentum = None if momentum is None else _sympify_scalar(momentum)
-        self.time = None if time is None else _sympify_scalar(time)
-        self.symmetries = []
-
         if kind is None:
             kind = "matrix" if matrix else ("vector" if vector else None)
         elif matrix or vector:
-            raise ValueError(
-                "Use either kind= or the legacy matrix/vector selector, not both."
-            )
+            raise ValueError("Use either kind= or the matrix/vector selector, not both.")
 
-        if kind is not None and (
-            not isinstance(kind, str) or kind not in self._KINDS
-        ):
-            raise ValueError(f"kind must be one of {tuple(sorted(self._KINDS))}.")
-
-        inferred_kind = self._infer_kind(expression) if expression is not None else None
+        inferred = self._infer_kind(expression) if expression is not None else None
         if kind is None:
-            kind = inferred_kind or "scalar"
-        elif inferred_kind is not None and inferred_kind != kind:
-            raise TypeError(
-                f"Propagator kind is {kind!r}, but expression is {inferred_kind!r}."
-            )
+            kind = inferred or "scalar"
+        if kind not in self._KINDS:
+            raise ValueError(f"kind must be one of {sorted(self._KINDS)}.")
+        if inferred is not None and inferred != kind:
+            raise TypeError(f"Propagator kind {kind!r} conflicts with expression geometry.")
 
         self.kind = kind
-        self.matrix = kind == "matrix"  # legacy public attribute
+        self.matrix = kind == "matrix"  # retained as a convenient query attribute
         self.vector = kind == "vector"
+        self.momentum = None if momentum is None else _scalar(momentum)
+        self.time = None if time is None else _scalar(time)
+        self.frequency = None if frequency is None else _scalar(frequency)
+        if self.time is not None and self.frequency is not None:
+            raise ValueError("Specify time or frequency, not both.")
+        if variables is None:
+            second_variable = self.time if self.time is not None else self.frequency
+            if self.momentum is not None and second_variable is not None:
+                variables = (self.momentum, second_variable)
+        if variables is None:
+            self.variables = None
+        elif isinstance(variables, sp.Symbol):
+            self.variables = (variables,)
+        else:
+            self.variables = tuple(_scalar(v) for v in variables)
+        self.parameters = None if parameters is None else tuple(_scalar(p) for p in parameters)
+        self.symmetries = []
         self.function = sp.Function(self.name)
-        self.expression = (
-            None if expression is None else self._validate_expression(expression)
-        )
+
+        if dimension is not None and (not isinstance(dimension, Integral)
+                                      or isinstance(dimension, bool) or dimension < 1):
+            raise ValueError("dimension must be a positive integer.")
+        if shape is not None:
+            if len(shape) != 2 or any(not isinstance(x, Integral) or isinstance(x, bool) or x < 1
+                                      for x in shape):
+                raise ValueError("shape must contain two positive integers.")
+            shape = tuple(int(x) for x in shape)
+        if rows is not None or cols is not None:
+            if rows is None or cols is None:
+                raise ValueError("Specify both rows and cols.")
+            if shape is not None:
+                raise ValueError("Specify shape or rows/cols, not both.")
+            shape = (rows, cols)
+
+        if self.kind == "scalar":
+            if dimension is not None or shape is not None:
+                raise ValueError("Scalar propagators do not have a dimension or shape.")
+            self.shape = None
+        elif self.kind == "vector":
+            if shape is not None:
+                raise ValueError("Vector propagators use dimension, not shape.")
+            if expression is not None:
+                inferred_dim = self._as_vector(expression).rows
+                if dimension is not None and int(dimension) != inferred_dim:
+                    raise ValueError("dimension does not match the supplied vector expression.")
+                dimension = inferred_dim
+            if dimension is None:
+                raise ValueError("A vector propagator requires dimension= or an expression.")
+            self.shape = (int(dimension), 1)
+        else:
+            if dimension is not None:
+                if shape is not None:
+                    raise ValueError("Specify dimension or shape, not both, for a matrix.")
+                shape = (int(dimension), int(dimension))
+            if expression is not None:
+                inferred_shape = sp.Matrix(unwrap(expression)).shape
+                if shape is not None and tuple(shape) != inferred_shape:
+                    raise ValueError("shape does not match the supplied matrix expression.")
+                shape = inferred_shape
+            if shape is None:
+                raise ValueError("A matrix propagator requires shape= or an expression.")
+            self.shape = tuple(shape)
+
+        self.expression = None if expression is None else self._validate_expression(expression)
 
     @staticmethod
     def _infer_kind(expression):
@@ -287,245 +315,324 @@ class Propagator:
             return "vector"
         if isinstance(expression, SymbolicMatrix):
             return "matrix"
-
         raw = unwrap(expression)
         if isinstance(raw, sp.MatrixBase):
             return "vector" if raw.rows == 1 or raw.cols == 1 else "matrix"
-
         if isinstance(raw, (list, tuple)):
-            try:
-                matrix = sp.Matrix(raw)
-            except (TypeError, ValueError):
-                return "scalar"
-            return "vector" if matrix.rows == 1 or matrix.cols == 1 else "matrix"
-
+            m = sp.Matrix(raw)
+            return "vector" if m.rows == 1 or m.cols == 1 else "matrix"
         return "scalar"
+
+    @staticmethod
+    def _as_vector(expression):
+        return SymbolicVector(unwrap(expression)).expr
 
     def _validate_expression(self, expression):
         raw = unwrap(expression)
-
         if self.kind == "scalar":
-            return _sympify_scalar(raw)
-
+            return _scalar(raw)
         if self.kind == "vector":
-            vector = SymbolicVector(raw)
-            return vector.expr
-
-        if not isinstance(raw, (sp.MatrixBase, list, tuple)):
-            raise TypeError(
-                "A matrix propagator requires a SymbolicMatrix or matrix-like expression."
-            )
-
+            return self._as_vector(raw)
         matrix = sp.Matrix(raw)
-        if matrix.rows == 0 or matrix.cols == 0:
-            raise ValueError("A matrix propagator expression cannot be empty.")
-        if matrix.rows != matrix.cols:
-            raise ValueError("A matrix propagator expression must be square.")
-        return matrix.applyfunc(_sympify_scalar)
+        if matrix.shape != self.shape:
+            raise ValueError(f"Expected matrix shape {self.shape}, got {matrix.shape}.")
+        return matrix.applyfunc(_scalar)
 
     @property
     def nargs(self):
-        """Number of arguments used by the abstract propagator function."""
-        return {"scalar": 2, "vector": 3, "matrix": 4}[self.kind]
+        """Number of independent-variable arguments (indices excluded)."""
+        if self.variables is not None:
+            return len(self.variables)
+        return None
 
-    def __call__(self, *args):
-        """Construct an abstract propagator component/call."""
-        if len(args) != self.nargs:
-            raise ValueError(
-                f"{self.kind.capitalize()} propagator {self.name} expects "
-                f"{self.nargs} arguments, got {len(args)}."
+    def _check_arguments(self, arguments):
+        arguments = tuple(_scalar(arg) for arg in arguments)
+        if self.variables is not None and len(arguments) != len(self.variables):
+            raise TypeError(
+                f"{self.name} expects {len(self.variables)} independent-variable "
+                f"arguments, received {len(arguments)}."
             )
-        return self.function(
-            *[_sympify_scalar(arg) for arg in args]
-        )
+        return arguments
 
-    def element(self, *args):
-        """Return an explicit component as a ``SymbolicExpression``.
+    def _call_atom(self, indices, arguments):
+        return self.function(*(tuple(indices) + tuple(arguments)))
 
-        Scalar: ``element()``; vector: ``element(i)``; matrix: ``element(i, j)``.
-        """
-        if self.expression is None:
-            raise ValueError(
-                f"Propagator {self.name!r} has no explicit expression."
-            )
-
+    def _component_value(self, indices, *arguments):
         if self.kind == "scalar":
-            if args:
-                raise ValueError("A scalar propagator element takes no indices.")
-            value = self.expression
-        elif self.kind == "vector":
-            if len(args) != 1:
-                raise ValueError(
-                    "A vector propagator element requires element(i)."
-                )
-            value = self.expression[args[0], 0]
+            raise TypeError("A scalar propagator has no indexed components.")
+        if self.kind == "vector":
+            if len(indices) != 1:
+                raise IndexError("A vector component requires one index.")
+            index = self._validate_index(indices[0], self.shape[0])
         else:
-            if len(args) != 2:
+            if len(indices) != 2:
+                raise IndexError("A matrix component requires two indices.")
+            index = tuple(self._validate_index(x, n) for x, n in zip(indices, self.shape))
+        arguments = self._check_arguments(arguments)
+        if self.expression is None:
+            call = self._call_atom((index,) if isinstance(index, Integral) else index, arguments)
+            return SymbolicScalar(call, name=f"{self.name} component",
+                                  **_metadata(arguments, parameters=self.parameters))
+        value = self.expression[index, 0] if self.kind == "vector" else self.expression[index]
+        value = self._evaluate_explicit(value, arguments)
+        return SymbolicScalar(value, name=f"{self.name} component",
+                              **_metadata(arguments, parameters=self.parameters))
+
+    @staticmethod
+    def _validate_index(index, size):
+        if isinstance(index, bool):
+            raise TypeError("Boolean values are not valid component indices.")
+        index = sp.sympify(index)
+        if index.is_Integer:
+            index = int(index)
+            if not 0 <= index < size:
+                raise IndexError(f"Component index {index} is outside [0, {size - 1}].")
+            return index
+        if index.is_integer is False:
+            raise TypeError("Component indices must be integers.")
+        return index
+
+    def _evaluate_explicit(self, expression, arguments):
+        if self.variables is None:
+            if arguments:
                 raise ValueError(
-                    "A matrix propagator element requires element(i, j)."
+                    "Evaluating an explicit propagator requires variables=(...)."
                 )
-            value = self.expression[args[0], args[1]]
+            return expression
+        replacements = dict(zip(self.variables, arguments))
+        return expression.xreplace(replacements)
 
-        return SymbolicExpression(value, name=f"{self.name} component")
+    def __call__(self, *arguments):
+        """Evaluate the full propagator at its independent-variable arguments."""
+        arguments = self._check_arguments(arguments)
+        metadata = _metadata(arguments, parameters=self.parameters)
+        if self.kind == "scalar":
+            if self.expression is None:
+                return SymbolicScalar(self.function(*arguments), name=self.name, **metadata)
+            return SymbolicScalar(self._evaluate_explicit(self.expression, arguments),
+                                  name=self.name, **metadata)
+        if self.kind == "vector":
+            if self.expression is None:
+                values = [self.function(i, *arguments) for i in range(self.shape[0])]
+            else:
+                values = [self._evaluate_explicit(self.expression[i, 0], arguments)
+                          for i in range(self.shape[0])]
+            return SymbolicVector(values, name=self.name, **metadata)
+        if self.expression is None:
+            values = [[self.function(i, j, *arguments)
+                       for j in range(self.shape[1])]
+                      for i in range(self.shape[0])]
+        else:
+            values = [[self._evaluate_explicit(self.expression[i, j], arguments)
+                       for j in range(self.shape[1])]
+                      for i in range(self.shape[0])]
+        return SymbolicMatrix(values, name=self.name, **metadata)
 
-    def set_expression(self, expression):
-        """Set or replace the explicit analytical expression."""
-        self.expression = self._validate_expression(expression)
-        return self
+    def __getitem__(self, index):
+        if self.kind == "scalar":
+            raise TypeError("A scalar propagator cannot be indexed.")
+        if self.kind == "vector":
+            if isinstance(index, tuple):
+                if len(index) != 1:
+                    raise IndexError("A vector propagator requires one component index.")
+                index = index[0]
+            return _PropagatorComponent(self, (index,))
+        if not isinstance(index, tuple) or len(index) != 2:
+            raise IndexError("A matrix propagator requires two indices: G[i, j].")
+        return _PropagatorComponent(self, index)
 
-    def add_symmetry(self, symmetry: PropagatorSymmetry):
-        """Register a custom or built-in propagator symmetry."""
+    def element(self, *indices):
+        """Alias for obtaining a callable component handle."""
+        if self.kind == "scalar":
+            if indices:
+                raise IndexError("A scalar propagator has no component indices.")
+            return self
+        if self.kind == "vector" and len(indices) == 1:
+            return self[indices[0]]
+        if self.kind == "matrix" and len(indices) == 2:
+            return self[indices[0], indices[1]]
+        raise IndexError("Incorrect number of component indices.")
+
+    def add_symmetry(self, symmetry=None, *, name=None, target_args=None,
+                     source_args=None, factor=1, canonical=False):
+        """Register a PropagatorSymmetry, or define one from its patterns."""
+        if symmetry is None:
+            symmetry = PropagatorSymmetry(name or "custom", target_args, source_args,
+                                          factor=factor, canonical=canonical)
         if not isinstance(symmetry, PropagatorSymmetry):
             raise TypeError("symmetry must be a PropagatorSymmetry instance.")
-        if len(symmetry.target_args) != self.nargs:
-            raise ValueError(
-                "The symmetry argument count does not match this propagator."
-            )
+        if self.variables is not None:
+            expected = (0 if self.kind == "scalar" else
+                        1 if self.kind == "vector" else 2) + len(self.variables)
+            if len(symmetry.target_args) != expected:
+                raise ValueError(
+                    f"This {self.kind} propagator symmetry requires {expected} total "
+                    "arguments (component indices followed by field arguments)."
+                )
         self.symmetries.append(symmetry)
         return symmetry
 
     @staticmethod
-    def _validate_sign(sign):
+    def _sign(sign):
         if sign not in (-1, 1):
             raise ValueError("sign must be +1 or -1.")
-        return sign
+        return sp.Integer(sign)
 
-    def add_momentum_parity(self, sign=1):
-        r"""Register ``G(..., -k, t) = sign * G(..., k, t)``."""
-        if self.momentum is None:
-            raise ValueError("Set momentum when constructing the propagator.")
-        self._validate_sign(sign)
+    def _symmetry_patterns(self):
+        """Return placeholders for component indices and declared variables."""
+        if self.variables is None:
+            raise ValueError(
+                "Declare variables=(...) (or momentum= and time=) before "
+                "registering built-in propagator symmetries."
+            )
+        n_indices = 0 if self.kind == "scalar" else (1 if self.kind == "vector" else 2)
+        indices = tuple(sp.Symbol(f"_G_i{n}") for n in range(n_indices))
+        variables = tuple(sp.Symbol(f"_G_x{n}") for n in range(len(self.variables)))
+        return indices, variables
 
-        k, t = sp.symbols("_G_k _G_t")
-        if self.kind == "scalar":
-            target, source = (-k, t), (k, t)
-        elif self.kind == "vector":
-            a = sp.Symbol("_G_a")
-            target, source = (a, -k, t), (a, k, t)
+    def add_variable_parity(self, variable, sign=1):
+        """Register even/odd parity under reversal of one field argument.
+
+        ``variable`` can be its position in ``variables`` or the actual symbol.
+        """
+        sign = self._sign(sign)
+        if self.variables is None:
+            raise ValueError("Set variables=... before using variable parity helpers.")
+        if isinstance(variable, Integral):
+            position = int(variable)
         else:
-            i, j = sp.symbols("_G_i _G_j")
-            target, source = (i, j, -k, t), (i, j, k, t)
-
+            variable = _scalar(variable)
+            if variable not in self.variables:
+                raise ValueError(f"{variable} is not a declared propagator variable.")
+            position = self.variables.index(variable)
+        if not 0 <= position < len(self.variables):
+            raise IndexError("Variable position is out of range.")
+        indices, variables = self._symmetry_patterns()
+        target = list(indices + variables)
+        source = list(target)
+        target[len(indices) + position] = -variables[position]
         return self.add_symmetry(
-            PropagatorSymmetry("momentum_parity", target, source, sign)
+            name=f"parity_{position}", target_args=target, source_args=source,
+            factor=sign,
         )
 
+    def add_momentum_parity(self, sign=1):
+        """Register G(...,-k,...) = sign G(...,k,...)."""
+        if self.momentum is None:
+            raise ValueError("Set momentum=... when constructing the propagator.")
+        return self.add_variable_parity(self.variables.index(self.momentum), sign)
+
     def add_time_parity(self, sign=1):
-        r"""Register ``G(..., k, -t) = sign * G(..., k, t)``."""
+        """Register G(...,-t) = sign G(...,t)."""
         if self.time is None:
-            raise ValueError("Set time when constructing the propagator.")
-        self._validate_sign(sign)
+            raise ValueError("Set time=... when constructing the propagator.")
+        return self.add_variable_parity(self.variables.index(self.time), sign)
 
-        k, t = sp.symbols("_G_k _G_t")
-        if self.kind == "scalar":
-            target, source = (k, -t), (k, t)
-        elif self.kind == "vector":
-            a = sp.Symbol("_G_a")
-            target, source = (a, k, -t), (a, k, t)
-        else:
-            i, j = sp.symbols("_G_i _G_j")
-            target, source = (i, j, k, -t), (i, j, k, t)
+    def add_frequency_parity(self, sign=1):
+        """Register G(...,-omega) = sign G(...,omega)."""
+        if self.frequency is None:
+            raise ValueError("Set frequency=... when constructing the propagator.")
+        return self.add_variable_parity(self.variables.index(self.frequency), sign)
 
+    def add_index_exchange(self, sign=1):
+        """Register G_ij(x) = sign G_ji(x), canonicalizing index order."""
+        if self.kind != "matrix":
+            raise TypeError("Index exchange is available only for matrix propagators.")
+        indices, variables = self._symmetry_patterns()
+        i, j = indices
         return self.add_symmetry(
-            PropagatorSymmetry("time_parity", target, source, sign)
+            name="index_exchange",
+            target_args=(i, j) + variables,
+            source_args=(j, i) + variables,
+            factor=self._sign(sign),
+            canonical=True,
+        )
+
+    def add_momentum_index_exchange(self, sign=1):
+        """Register G_ji(-k,...) = sign G_ij(k,...)."""
+        if self.kind != "matrix":
+            raise TypeError("Momentum/index exchange requires a matrix propagator.")
+        if self.momentum is None or self.variables is None:
+            raise ValueError("Set momentum= and variables= when constructing the propagator.")
+        indices, variables = self._symmetry_patterns()
+        i, j = indices
+        k_position = self.variables.index(self.momentum)
+        target_variables = list(variables)
+        target_variables[k_position] = -variables[k_position]
+        return self.add_symmetry(
+            name="momentum_index_exchange",
+            target_args=(j, i) + tuple(target_variables),
+            source_args=(i, j) + variables,
+            factor=self._sign(sign),
         )
 
     def add_time_index_exchange(self, sign=1):
-        r"""Register ``G(i,j,k,-t) = sign * G(j,i,k,t)``."""
+        """Register G_ij(...,-t) = sign G_ji(...,t)."""
         if self.kind != "matrix":
-            raise ValueError("Time/index exchange requires a matrix propagator.")
-        if self.time is None:
-            raise ValueError("Set time when constructing the propagator.")
-        self._validate_sign(sign)
-
-        i, j, k, t = sp.symbols("_G_i _G_j _G_k _G_t")
+            raise TypeError("Time/index exchange requires a matrix propagator.")
+        if self.time is None or self.variables is None:
+            raise ValueError("Set time= and variables= when constructing the propagator.")
+        indices, variables = self._symmetry_patterns()
+        i, j = indices
+        t_position = self.variables.index(self.time)
+        target_variables = list(variables)
+        target_variables[t_position] = -variables[t_position]
         return self.add_symmetry(
-            PropagatorSymmetry(
-                "time_index_exchange",
-                (i, j, k, -t),
-                (j, i, k, t),
-                sign,
-            )
+            name="time_index_exchange",
+            target_args=(i, j) + tuple(target_variables),
+            source_args=(j, i) + variables,
+            factor=self._sign(sign),
         )
 
-    def add_transpose_symmetry(self, sign=1):
-        r"""Register ``G(i,j,k,t) = sign * G(j,i,k,t)``."""
-        if self.kind != "matrix":
-            raise ValueError("Transpose symmetry requires a matrix propagator.")
-        self._validate_sign(sign)
-
-        i, j, k, t = sp.symbols("_G_i _G_j _G_k _G_t")
-        return self.add_symmetry(
-            PropagatorSymmetry(
-                "transpose",
-                (i, j, k, t),
-                (j, i, k, t),
-                sign,
-                canonical=True,
-            )
-        )
-
-    def add_default_symmetries(
-        self,
-        *,
-        momentum_parity=None,
-        time_parity=None,
-        time_index_exchange=None,
-        transpose=None,
-    ):
-        """Register selected built-in symmetry rules in one call.
-
-        Each argument is ``None`` (do not register), ``+1`` (even/symmetric)
-        or ``-1`` (odd/antisymmetric). No symmetry is assumed by default.
-        """
+    def add_default_symmetries(self, *, momentum_parity=None, time_parity=None,
+                               index_exchange=None, momentum_index_exchange=None,
+                               time_index_exchange=None):
+        """Register selected standard symmetries; None means no assumption."""
         options = (
-            ("momentum_parity", momentum_parity),
-            ("time_parity", time_parity),
-            ("time_index_exchange", time_index_exchange),
-            ("transpose", transpose),
+            ("momentum_parity", momentum_parity, self.add_momentum_parity),
+            ("time_parity", time_parity, self.add_time_parity),
+            ("index_exchange", index_exchange, self.add_index_exchange),
+            ("momentum_index_exchange", momentum_index_exchange,
+             self.add_momentum_index_exchange),
+            ("time_index_exchange", time_index_exchange, self.add_time_index_exchange),
         )
-        for name, sign in options:
-            if sign is None:
-                continue
-            if name == "momentum_parity":
-                self.add_momentum_parity(sign)
-            elif name == "time_parity":
-                self.add_time_parity(sign)
-            elif name == "time_index_exchange":
-                self.add_time_index_exchange(sign)
-            else:
-                self.add_transpose_symmetry(sign)
+        for _name, sign, method in options:
+            if sign is not None:
+                method(sign)
         return self
 
     def clear_symmetries(self):
-        """Remove all registered symmetry rules."""
         self.symmetries.clear()
+        return self
+
+    def set_expression(self, expression, variables=None):
+        if variables is not None:
+            self.variables = tuple(_scalar(v) for v in variables)
+        inferred = self._infer_kind(expression)
+        if inferred != self.kind:
+            raise TypeError("Expression geometry does not match propagator kind.")
+        self.expression = self._validate_expression(expression)
         return self
 
     def display(self):
         print(f"Propagator: {self.name}")
-        print(f"Type: {self.kind}")
-        print(f"Momentum: {self.momentum}")
-        print(f"Time: {self.time}")
-        print(f"Explicit expression available: {self.expression is not None}")
+        print(f"Geometry: {self.kind}")
+        print(f"Shape: {self.shape}")
+        print(f"Variables: {self.variables}")
         print("Registered symmetries:")
         if not self.symmetries:
             print("  (none)")
-        else:
-            for symmetry in self.symmetries:
-                print(f"  - {symmetry}")
+        for symmetry in self.symmetries:
+            print(f"  - {symmetry}")
         return self
 
     def __repr__(self):
-        return (
-            f"Propagator(name={self.name!r}, kind={self.kind!r}, "
-            f"expression={'set' if self.expression is not None else None!r}, "
-            f"symmetries={len(self.symmetries)})"
-        )
+        return (f"Propagator(name={self.name!r}, kind={self.kind!r}, "
+                f"shape={self.shape!r}, symmetries={len(self.symmetries)})")
 
 
 class PropagatorSimplifier:
-    """Apply registered propagator symmetry rules to symbolic expressions."""
+    """Simplify expressions using only explicitly registered propagator rules."""
 
     def __init__(self, propagators=None):
         self.propagators = []
@@ -535,19 +642,14 @@ class PropagatorSimplifier:
             for propagator in propagators:
                 self.add_propagator(propagator)
 
-    def add_propagator(self, propagator: Propagator):
-        """Register a propagator; reject ambiguous duplicate function names."""
+    def add_propagator(self, propagator):
         if not isinstance(propagator, Propagator):
             raise TypeError("Expected a Propagator instance.")
-
-        for existing in self.propagators:
-            if existing.function == propagator.function:
-                if existing is propagator:
-                    return self
-                raise ValueError(
-                    f"A propagator named {propagator.name!r} is already registered."
-                )
-
+        if any(p.function == propagator.function for p in self.propagators):
+            existing = next(p for p in self.propagators if p.function == propagator.function)
+            if existing is propagator:
+                return self
+            raise ValueError(f"A propagator named {propagator.name!r} is already registered.")
         self.propagators.append(propagator)
         return self
 
@@ -555,65 +657,46 @@ class PropagatorSimplifier:
         for propagator in self.propagators:
             if atom.func != propagator.function:
                 continue
-
             current = atom
             total_factor = sp.Integer(1)
             for symmetry in propagator.symmetries:
-                replacement = symmetry.apply_with_factor(current)
-                if replacement is not None:
-                    factor, transformed_call = replacement
+                result = symmetry.apply_with_factor(current)
+                if result is not None:
+                    factor, transformed = result
+                    if transformed == current and factor != 1:
+                        return sp.Integer(0)
                     total_factor *= factor
-                    current = transformed_call
+                    current = transformed
             return total_factor * current
-
         return atom
 
     def simplify_propagators(self, expression):
-        """Apply each registered symmetry at most once to each function call."""
         original = expression
-        expression = sp.sympify(unwrap(expression))
-
-        known_functions = {prop.function for prop in self.propagators}
+        raw = sp.sympify(unwrap(expression))
+        known = {p.function for p in self.propagators}
         replacements = {}
-        for atom in expression.atoms(sp.Function):
-            if atom.func not in known_functions:
-                continue
-            rewritten = self._rewrite_call(atom)
-            # Do not include unchanged outer calls: xreplace treats an exact
-            # match as terminal and would otherwise skip rewrites in children.
-            if rewritten != atom:
-                replacements[atom] = rewritten
-        result = expression.xreplace(replacements)
+        for atom in raw.atoms(sp.Function):
+            if atom.func in known:
+                updated = self._rewrite_call(atom)
+                if updated != atom:
+                    replacements[atom] = updated
+        result = raw.xreplace(replacements)
         return _rewrap_like(original, result)
 
-    def simplify(self, expression, algebraic=False, max_passes=5):
-        """Rewrite to a fixed point, stopping if a rewrite cycle is detected.
-
-        ``max_passes`` must be a positive integer. Algebraic simplification is
-        optional because it can be expensive and is independent of symmetry
-        rewriting.
-        """
-        if (
-            not isinstance(max_passes, Integral)
-            or isinstance(max_passes, bool)
-            or max_passes < 1
-        ):
+    def simplify(self, expression, algebraic=False, max_passes=10):
+        if not isinstance(max_passes, Integral) or isinstance(max_passes, bool) or max_passes < 1:
             raise ValueError("max_passes must be a positive integer.")
         if not isinstance(algebraic, bool):
             raise TypeError("algebraic must be a boolean.")
-
         original = expression
         result = sp.sympify(unwrap(expression))
         seen = {result}
-
         for _ in range(int(max_passes)):
-            updated = self.simplify_propagators(result)
+            updated = sp.sympify(unwrap(self.simplify_propagators(result)))
             if updated == result or updated in seen:
                 break
             seen.add(updated)
-            result = sp.sympify(unwrap(updated))
-
+            result = updated
         if algebraic:
             result = sp.simplify(result)
-
         return _rewrap_like(original, result)

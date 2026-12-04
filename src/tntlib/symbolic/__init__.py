@@ -1,26 +1,27 @@
-
 """
 Symbolic computation tools for scientific physics.
 
 Public modules
 --------------
 expressions
-    Generic symbolic expressions, vectors, matrices and collections.
+    Generic symbolic expressions, scalar/vector/matrix fields and collections.
 propagator
-    Scalar, vector and matrix propagators and symmetry rewriting.
-noise
-    Scalar and vector-valued symbolic noise fields.
+    Scalar, vector and matrix propagators with explicitly registered symmetries.
+noise_field
+    Scalar and vector-valued symbolic Gaussian noise fields.
+noise_covariance
+    Symbolic covariance matrices associated with noise fields.
 wick_engine
     Gaussian Wick-contraction engine.
-dynamical_matrix, noise_variance, correlation_matrix
+dynamical_matrix, correlation_matrix
     Physics-specific symbolic matrix objects.
 lyapunov_solver
     Symbolic solver for the continuous Lyapunov equation.
 """
 
 from .expressions import (
-    SymbolicObject,
     SymbolicExpression,
+    SymbolicScalar,
     SymbolicVector,
     SymbolicMatrix,
     SymbolicSet,
@@ -34,24 +35,20 @@ from .propagator import (
     PropagatorSimplifier,
 )
 
-from .noise import Noise
+from .noise_field import NoiseField
+from .noise_covariance import NoiseCovariance
 from .wick_engine import WickEngine
 
 from .dynamical_matrix import DynamicalMatrix
-from .noise_variance import NoiseVariance
 from .correlation_matrix import CorrelationMatrix
 
 from .lyapunov_solver import LyapunovSolver
 
 
-# Backward-compatible public alias.
-SymbolicPropagator = Propagator
-
-
 __all__ = [
     # Generic symbolic infrastructure
-    "SymbolicObject",
     "SymbolicExpression",
+    "SymbolicScalar",
     "SymbolicVector",
     "SymbolicMatrix",
     "SymbolicSet",
@@ -60,17 +57,16 @@ __all__ = [
 
     # Propagators
     "Propagator",
-    "SymbolicPropagator",
     "PropagatorSymmetry",
     "PropagatorSimplifier",
 
     # Noise and Wick engine
-    "Noise",
+    "NoiseField",
+    "NoiseCovariance",
     "WickEngine",
 
     # Physics-specific matrices
     "DynamicalMatrix",
-    "NoiseVariance",
     "CorrelationMatrix",
 
     # Solvers

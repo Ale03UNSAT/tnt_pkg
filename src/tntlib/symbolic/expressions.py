@@ -1,17 +1,37 @@
 """Generic symbolic objects and wrappers used throughout ``tntlib.symbolic``.
 
 This module deliberately contains no physics-specific objects or solvers.
+Field wrappers preserve scalar/vector/matrix geometry through algebra,
+component access, argument re-binding and substitution. Noise factors remain
+ordinary SymPy undefined-function atoms so statistical contraction can be
+handled by the Wick engine.
 Dependencies: numpy, sympy
 """
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 import numpy as np
 import sympy as sp
 
 def unwrap(value):
-    """Return the underlying SymPy object if *value* is a TNT wrapper."""
-    return value.expr if isinstance(value, SymbolicObject) else value
+    # Return the underlying SymPy object for TNT wrappers.
+    wrapper_types = tuple(
+        cls for cls in (globals().get("SymbolicExpression"),
+                        globals().get("_FieldBase"))
+        if isinstance(cls, type)
+    )
+    if wrapper_types and isinstance(value, wrapper_types):
+        return value.expr
+    # SymPy constructors do not consistently unwrap TNT objects nested inside
+    # Python containers. Unwrap recursively before building vectors/matrices.
+    if isinstance(value, list):
+        return [unwrap(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(unwrap(item) for item in value)
+    if isinstance(value, dict):
+        return {key: unwrap(item) for key, item in value.items()}
+    if isinstance(value, sp.MatrixBase):
+        return value.applyfunc(unwrap)
+    return value
 
 
 _unwrap = unwrap
@@ -25,6 +45,82 @@ def _free_symbols(expression):
     if isinstance(expression, dict):
         return set().union(*(sp.sympify(value).free_symbols for value in expression.values())) if expression else set()
     return set(sp.sympify(expression).free_symbols)
+
+
+def _as_symbol_tuple(symbols):
+    """Normalize one symbol or an iterable of symbols to an ordered tuple."""
+    if symbols is None:
+        return ()
+    if isinstance(symbols, sp.Symbol):
+        return (symbols,)
+    return tuple(unwrap(symbol) for symbol in symbols)
+
+
+
+def _ordered_free_symbols(expressions):
+    """Collect free symbols in first-appearance order from expressions."""
+    if not isinstance(expressions, (tuple, list)):
+        expressions = (expressions,)
+    ordered = []
+    seen = set()
+    for expression in expressions:
+        expression = sp.sympify(unwrap(expression))
+        for node in sp.preorder_traversal(expression):
+            if isinstance(node, sp.Symbol) and node not in seen:
+                ordered.append(node)
+                seen.add(node)
+    return tuple(ordered)
+
+
+def _substituted_metadata(variable_order, variables, parameters, substitutions):
+    """Update symbol metadata consistently with an exact substitution.
+
+    A declared symbol replaced by a scalar is removed from metadata. If it is
+    replaced by another symbolic expression, the replacement's free symbols
+    inherit the original symbol's metadata category.
+    """
+    variable_order = tuple(variable_order)
+    variables = set(variables)
+    parameters = set(parameters)
+
+    def replacements_for(symbol):
+        if symbol not in substitutions:
+            return (symbol,)
+        replacement = sp.sympify(unwrap(substitutions[symbol]))
+        return _ordered_free_symbols(replacement)
+
+    new_variable_order = []
+    for symbol in variable_order:
+        if symbol in variables:
+            for replacement_symbol in replacements_for(symbol):
+                if replacement_symbol not in new_variable_order:
+                    new_variable_order.append(replacement_symbol)
+
+    # Preserve variables that may not have been present in the declared order.
+    for symbol in sorted(variables - set(variable_order), key=lambda item: item.name):
+        for replacement_symbol in replacements_for(symbol):
+            if replacement_symbol not in new_variable_order:
+                new_variable_order.append(replacement_symbol)
+
+    new_variables = set(new_variable_order)
+    new_parameters = set()
+    for symbol in sorted(parameters, key=lambda item: item.name):
+        for replacement_symbol in replacements_for(symbol):
+            if replacement_symbol not in new_variables:
+                new_parameters.add(replacement_symbol)
+
+    return tuple(new_variable_order), new_variables, new_parameters
+
+
+def _update_substituted_metadata(obj, substitutions):
+    """Apply substitution-aware metadata updates to a symbolic wrapper."""
+    variable_order, variables, parameters = _substituted_metadata(
+        obj._variable_order, obj._variables, obj._parameters, substitutions
+    )
+    obj._variable_order = variable_order
+    obj._variables = variables
+    obj._parameters = parameters
+    return obj
 
 
 def _normalize_symbol_group(symbols, available, label):
@@ -160,12 +256,16 @@ def _as_column_vector(expression):
     return vector
 
 
-def _wrap_matrix_result(expression, name=None):
-    """Wrap a SymPy matrix, preserving the column-vector abstraction."""
+def _wrap_matrix_result(expression, name=None, variables=None, parameters=None):
+    """Wrap a SymPy matrix, preserving vector geometry and field metadata."""
     matrix = sp.Matrix(expression)
     if matrix.cols == 1:
-        return SymbolicVector(matrix, name=name)
-    return SymbolicMatrix(matrix, name=name)
+        return SymbolicVector(
+            matrix, name=name, variables=variables, parameters=parameters
+        )
+    return SymbolicMatrix(
+        matrix, name=name, variables=variables, parameters=parameters
+    )
 
 
 def _vector_latex(vector):
@@ -179,29 +279,50 @@ def _vector_pretty(vector):
     return f"({entries})ᵀ"
 
 
-class SymbolicObject(ABC):
-    """Base class for TNT symbolic wrappers around SymPy objects."""
+class SymbolicExpression:
+    """Explicit scalar SymPy expression with variable/parameter metadata."""
     def __init__(self, expression, name=None, variables=None, parameters=None):
+        expression = sp.sympify(unwrap(expression))
+        if isinstance(expression, sp.MatrixBase):
+            raise TypeError("SymbolicExpression represents a scalar expression, not a matrix.")
         self.expr = expression
         self.name = name
+        if variables is None:
+            declared_variables = ()
+        elif isinstance(variables, sp.Symbol):
+            declared_variables = (unwrap(variables),)
+        else:
+            declared_variables = tuple(unwrap(v) for v in variables)
+        self._variable_order = declared_variables
         available = _free_symbols(expression)
+        # Declared field arguments remain metadata even if a particular
+        # explicit component no longer depends on every independent variable.
+        if variables is not None:
+            declared = [unwrap(v) for v in (variables if not isinstance(variables, sp.Symbol) else (variables,))]
+            available.update(declared)
+        if parameters is not None:
+            declared = [unwrap(p) for p in (parameters if not isinstance(parameters, sp.Symbol) else (parameters,))]
+            available.update(declared)
         self._variables = _normalize_symbol_group(variables, available, "variables")
         self._parameters = _normalize_symbol_group(parameters, available, "parameters")
         overlap = self._variables & self._parameters
         if overlap:
             raise ValueError(f"Symbols cannot be both variables and parameters: {overlap}.")
 
-    @abstractmethod
     def _new(self, expression):
-        """Construct a new object of the same symbolic type."""
+        """Construct a new explicit scalar expression preserving metadata."""
+        return SymbolicExpression(expression, name=self.name,
+                                 **self._metadata_kwargs(expression))
 
     def _sympy_(self):
         return self.expr
 
     @property
     def variables(self):
-        """Symbols explicitly classified as independent variables."""
-        return tuple(sorted(self._variables, key=lambda symbol: symbol.name))
+        """Independent variables in their declared argument order."""
+        ordered = [v for v in self._variable_order if v in self._variables]
+        ordered.extend(sorted(self._variables - set(ordered), key=lambda symbol: symbol.name))
+        return tuple(ordered)
 
     @property
     def parameters(self):
@@ -213,6 +334,8 @@ class SymbolicObject(ABC):
         available = _free_symbols(self.expr)
         new_variables = _normalize_symbol_group(variables, available, "variables")
         self._variables = new_variables
+        supplied_order = _as_symbol_tuple(variables)
+        self._variable_order = supplied_order
         if classify_remaining:
             self._parameters = available - new_variables
         else:
@@ -236,6 +359,7 @@ class SymbolicObject(ABC):
         if overlap:
             raise ValueError(f"Symbols cannot be both variables and parameters: {overlap}.")
         self._variables, self._parameters = new_variables, new_parameters
+        self._variable_order = _as_symbol_tuple(variables)
         return self
 
     def unclassified_symbols(self):
@@ -245,10 +369,9 @@ class SymbolicObject(ABC):
 
     def _metadata_kwargs(self, expression):
         """Metadata to pass to a newly constructed wrapper of the same type."""
-        available = _free_symbols(expression)
         return {
-            "variables": self._variables & available,
-            "parameters": self._parameters & available,
+            "variables": tuple(self._variable_order),
+            "parameters": tuple(sorted(self._parameters, key=lambda x: x.name)),
         }
 
     def copy(self):
@@ -256,7 +379,10 @@ class SymbolicObject(ABC):
 
     def sub(self, substitutions, simultaneous=True):
         substitutions = {unwrap(k): unwrap(v) for k, v in substitutions.items()}
-        return self._new(self.expr.subs(substitutions, simultaneous=simultaneous))
+        result = self._new(self.expr.subs(substitutions, simultaneous=simultaneous))
+        return _update_substituted_metadata(result, substitutions)
+
+    substitute = sub
 
     def simplify(self, method="simplify"):
         methods = {"simplify": sp.simplify, "factor": sp.factor, "expand": sp.expand,
@@ -374,23 +500,21 @@ class SymbolicObject(ABC):
         return f"{self.__class__.__name__}({self.expr})"
 
 
-class SymbolicExpression(SymbolicObject):
-    """Wrapper for a scalar SymPy expression."""
-    def __init__(self, expression, name=None, variables=None, parameters=None):
-        expression = sp.sympify(unwrap(expression))
-        if isinstance(expression, sp.MatrixBase):
-            raise TypeError("SymbolicExpression represents a scalar; use SymbolicVector or SymbolicMatrix.")
-        super().__init__(expression, name, variables=variables, parameters=parameters)
-
-    def _new(self, expression):
-        return SymbolicExpression(expression, name=self.name, **self._metadata_kwargs(expression))
     def __add__(self, other): return self._new(self.expr + unwrap(other))
     def __radd__(self, other): return self.__add__(other)
     def __sub__(self, other): return self._new(self.expr - unwrap(other))
     def __rsub__(self, other): return self._new(unwrap(other) - self.expr)
     def __mul__(self, other):
         result = self.expr * unwrap(other)
-        return _wrap_matrix_result(result) if isinstance(result, sp.MatrixBase) else self._new(result)
+        return (
+            _wrap_matrix_result(
+                result,
+                variables=self.variables,
+                parameters=self.parameters,
+            )
+            if isinstance(result, sp.MatrixBase)
+            else self._new(result)
+        )
     def __rmul__(self, other): return self.__mul__(other)
     def __truediv__(self, other): return self._new(self.expr / unwrap(other))
     def __rtruediv__(self, other): return self._new(unwrap(other) / self.expr)
@@ -424,372 +548,755 @@ class SymbolicExpression(SymbolicObject):
         coefficients = {p: c for p, c in coefficients.items() if c != 0}
         return SeriesResult(result, coefficients, variable, point, order)
 
+class _FieldBase:
+    """Geometry-preserving container for abstract fields and explicit entries.
 
-class SymbolicVector(SymbolicObject):
-    """Symbolic column vector; displayed as a row with a superscript transpose."""
+    A field stores a SymPy scalar or matrix expression. Its geometry is fixed by
+    its concrete subclass; substitution changes entries, never the outer type.
+    """
+    _geometry = None
+
     def __init__(self, expression, name=None, variables=None, parameters=None):
-        vector = _as_column_vector(expression)
-        if vector.rows == 0:
-            raise ValueError("A SymbolicVector cannot be empty.")
-        super().__init__(vector, name, variables=variables, parameters=parameters)
+        expression = unwrap(expression)
+        if self._geometry == "scalar":
+            expression = sp.sympify(expression)
+            if isinstance(expression, sp.MatrixBase):
+                raise TypeError("A SymbolicScalar must contain a scalar expression.")
+        elif self._geometry == "vector":
+            expression = _as_column_vector(expression)
+        elif self._geometry == "matrix":
+            if not isinstance(expression, sp.MatrixBase):
+                expression = sp.Matrix(expression)
+            else:
+                expression = sp.Matrix(expression)
+        self.expr = expression
+        self.name = name
+        self._variable_order = _as_symbol_tuple(variables)
+        available = _free_symbols(expression)
+        # Keep declared independent variables even when a component does not
+        # explicitly depend on all of them after substitution.
+        if variables is not None:
+            declared = (variables,) if isinstance(variables, sp.Symbol) else tuple(variables)
+            available.update(unwrap(v) for v in declared)
+        if parameters is not None:
+            declared = (parameters,) if isinstance(parameters, sp.Symbol) else tuple(parameters)
+            available.update(unwrap(p) for p in declared)
+        self._variables = _normalize_symbol_group(variables, available, "variables")
+        self._parameters = _normalize_symbol_group(parameters, available, "parameters")
+        overlap = self._variables & self._parameters
+        if overlap:
+            raise ValueError(f"Symbols cannot be both variables and parameters: {overlap}.")
 
-    def _new(self, expression):
-        return SymbolicVector(expression, name=self.name, **self._metadata_kwargs(expression))
+    @property
+    def variables(self):
+        ordered = [v for v in self._variable_order if v in self._variables]
+        ordered.extend(sorted(self._variables - set(ordered), key=lambda x: x.name))
+        return tuple(ordered)
+
+    @property
+    def parameters(self):
+        return tuple(sorted(self._parameters, key=lambda x: x.name))
+
+    @property
+    def symbols(self):
+        return _free_symbols(self.expr)
+
+    def _metadata_kwargs(self, expression=None, other=None):
+        variables = list(self._variable_order)
+        parameters = list(self._parameters)
+        if isinstance(other, _FieldBase):
+            variables.extend(v for v in other._variable_order if v not in variables)
+            parameters.extend(p for p in other._parameters if p not in parameters)
+        elif isinstance(other, SymbolicExpression):
+            variables.extend(v for v in sorted(other._variables, key=lambda x: x.name) if v not in variables)
+            parameters.extend(p for p in other._parameters if p not in parameters)
+        overlap = set(variables) & set(parameters)
+        parameters = [p for p in parameters if p not in overlap]
+        return {"variables": tuple(variables), "parameters": tuple(parameters)}
+
+    def _new(self, expression, other=None):
+        return self.__class__(expression, name=self.name,
+                              **self._metadata_kwargs(expression, other))
+
+    def copy(self):
+        return self._new(self.expr)
+
+    def __call__(self, *arguments):
+        """Return an independent instance of this field at new arguments.
+
+        The arguments replace the field's declared variables exactly, including
+        when an argument is a composite expression such as ``t - s``. The
+        returned object's variable metadata contains the free symbols appearing
+        in those arguments, in first-appearance order. Existing parameters
+        remain parameters unless they are explicitly used as arguments.
+        """
+        if len(arguments) != len(self._variable_order):
+            raise TypeError(
+                f"{self.__class__.__name__} expects {len(self._variable_order)} "
+                f"arguments, received {len(arguments)}."
+            )
+
+        arguments = tuple(sp.sympify(unwrap(arg)) for arg in arguments)
+        replacements = dict(zip(self._variable_order, arguments))
+
+        if isinstance(self.expr, sp.MatrixBase):
+            result = self.expr.applyfunc(lambda entry: entry.xreplace(replacements))
+        else:
+            result = self.expr.xreplace(replacements)
+
+        # Composite arguments can introduce additional symbols. Preserve all
+        # of them: e.g. G(k, t-s) has variables (k, t, s), not just (k,).
+        argument_symbols = _ordered_free_symbols(arguments)
+        new_variables = tuple(argument_symbols)
+        new_parameters = tuple(
+            parameter for parameter in self._parameters
+            if parameter not in set(new_variables)
+        )
+
+        return self.__class__(
+            result,
+            name=self.name,
+            variables=new_variables,
+            parameters=new_parameters,
+        )
+
+
+    def sub(self, substitutions, simultaneous=True):
+        """Substitute symbols/components and update the associated metadata."""
+        mapping = {unwrap(key): unwrap(value) for key, value in substitutions.items()}
+        if isinstance(self.expr, sp.MatrixBase):
+            result_expression = self.expr.applyfunc(lambda entry: entry.xreplace(mapping))
+        else:
+            result_expression = self.expr.xreplace(mapping)
+        result = self._new(result_expression)
+        return _update_substituted_metadata(result, mapping)
+
+    def substitute(self, substitutions):
+        """Alias for exact component substitution via :meth:`sub`."""
+        return self.sub(substitutions)
+
+    def with_variables(self, *variables):
+        """Return the same field with every applied undefined function re-argued."""
+        if len(variables) == 1 and not isinstance(variables[0], sp.Symbol):
+            variables = tuple(variables[0])
+        variables = tuple(unwrap(v) for v in variables)
+        if any(not isinstance(v, sp.Symbol) for v in variables):
+            raise TypeError("with_variables expects SymPy Symbol objects.")
+        old_variables = self._variable_order
+        if len(old_variables) != len(variables):
+            raise ValueError(
+                f"This field has {len(old_variables)} independent variables; "
+                f"received {len(variables)} replacements."
+            )
+        replacements = {}
+        expressions = list(self.expr) if isinstance(self.expr, sp.MatrixBase) else [self.expr]
+        for expression in expressions:
+            for function_call in expression.atoms(sp.core.function.AppliedUndef):
+                if len(function_call.args) == len(old_variables):
+                    replacements[function_call] = function_call.func(*variables)
+        if isinstance(self.expr, sp.MatrixBase):
+            result = self.expr.applyfunc(lambda entry: entry.xreplace(replacements))
+        else:
+            result = self.expr.xreplace(replacements)
+        return self.__class__(result, name=self.name, variables=variables,
+                              parameters=self._parameters)
+
+    def simplify(self, method="simplify"):
+        methods = {"simplify": sp.simplify, "factor": sp.factor,
+                   "expand": sp.expand, "cancel": sp.cancel,
+                   "together": sp.together}
+        if method not in methods:
+            raise ValueError(f"Unknown simplification method {method!r}.")
+        return self._new(
+            self.expr.applyfunc(methods[method]) if isinstance(self.expr, sp.MatrixBase)
+            else methods[method](self.expr)
+        )
+
+    def expand(self, **kwargs):
+        if isinstance(self.expr, sp.MatrixBase):
+            return self._new(self.expr.applyfunc(lambda x: sp.expand(x, **kwargs)))
+        return self._new(sp.expand(self.expr, **kwargs))
+
+    def factor(self):
+        if isinstance(self.expr, sp.MatrixBase):
+            return self._new(self.expr.applyfunc(sp.factor))
+        return self._new(sp.factor(self.expr))
 
     def collect(self, variable=None, order="descending", symbols=None,
                 expand_first=False, return_coeffs=False, **kwargs):
-        """Collect every entry using the selected symbol order."""
         if return_coeffs:
-            raise TypeError("return_coeffs=True is supported for SymbolicExpression, not vectors or matrices.")
+            raise TypeError("return_coeffs=True is available on scalar SymbolicExpression objects.")
         if variable is not None:
             if symbols is not None:
                 raise ValueError("Pass either 'variable' or 'symbols', not both.")
             symbols = variable
         selected = _collection_symbols(self, symbols)
-        collected = self.expr.applyfunc(
-            lambda entry: _collect_expression(
-                entry, selected, order=order,
-                expand_first=expand_first, **kwargs
+        if isinstance(self.expr, sp.MatrixBase):
+            result = self.expr.applyfunc(
+                lambda x: _collect_expression(x, selected, order, expand_first, **kwargs)
             )
-        )
-        return self._new(collected)
+        else:
+            result = _collect_expression(self.expr, selected, order, expand_first, **kwargs)
+        return self._new(result)
+
+    def display(self, use_latex=False):
+        if self.name:
+            print(f"\n{self.name}\n{'=' * len(self.name)}")
+        print(sp.latex(self.expr) if use_latex else sp.pretty(self.expr, use_unicode=True))
+        return self
+
+    def tonumpy(self, variables=None, modules="numpy"):
+        if variables is None:
+            variables = sorted(self.symbols, key=lambda x: x.name)
+        else:
+            variables = tuple(unwrap(v) for v in variables)
+        function = sp.lambdify(tuple(variables), self.expr, modules=modules)
+        if isinstance(self.expr, sp.MatrixBase):
+            return lambda *args: np.asarray(function(*args), dtype=complex)
+        return function
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({self.expr})"
+
+
+def _wrap_scalar_entry(expression, name=None, variables=None, parameters=None):
+    """Wrap an entry as a field scalar if it contains undefined functions,
+    otherwise as an explicit scalar expression.
+    """
+    expression = sp.sympify(unwrap(expression))
+    if expression.atoms(sp.core.function.AppliedUndef):
+        return SymbolicScalar(expression, name=name, variables=variables, parameters=parameters)
+    return SymbolicExpression(expression, name=name, variables=variables, parameters=parameters)
+
+
+def _rebind_entries(entries, variables):
+    """Preserve undefined-function names while replacing their argument list."""
+    variables = tuple(unwrap(v) for v in variables)
+    result = []
+    for entry in entries:
+        expression = sp.sympify(unwrap(entry))
+        replacements = {}
+        for call in expression.atoms(sp.core.function.AppliedUndef):
+            if len(call.args) == len(variables):
+                replacements[call] = call.func(*variables)
+        result.append(expression.xreplace(replacements))
+    return result
+
+
+class SymbolicScalar(_FieldBase):
+    """Scalar field, abstract before substitution and explicit afterwards."""
+    _geometry = "scalar"
+
+    def __init__(self, expression, *args, name=None, variables=None, parameters=None):
+        if isinstance(expression, str):
+            if variables is None:
+                variables = args
+            elif args:
+                raise TypeError("Specify variables either positionally or with variables=, not both.")
+            expression = sp.Function(expression)(*_as_symbol_tuple(variables))
+            name = name or str(expression.func)
+        elif args:
+            raise TypeError("Positional arguments after an explicit scalar expression are not supported.")
+        super().__init__(expression, name=name, variables=variables, parameters=parameters)
+
+    def series(self, variable, point=0, order=6, simplify=False):
+        return SymbolicExpression(self.expr, name=self.name,
+                                  variables=self.variables, parameters=self.parameters).series(
+                                      variable, point, order, simplify
+                                  )
+
+    def __add__(self, other):
+        other_expr = unwrap(other)
+        if isinstance(other_expr, sp.MatrixBase):
+            return NotImplemented
+        return self._new(self.expr + other_expr, other if isinstance(other, (_FieldBase, SymbolicExpression)) else None)
+    __radd__ = __add__
+
+    def __sub__(self, other):
+        return self._new(self.expr - unwrap(other), other if isinstance(other, (_FieldBase, SymbolicExpression)) else None)
+
+    def __rsub__(self, other):
+        return self._new(unwrap(other) - self.expr, other if isinstance(other, (_FieldBase, SymbolicExpression)) else None)
+
+    def __mul__(self, other):
+        other_expr = unwrap(other)
+        if isinstance(other_expr, sp.MatrixBase):
+            metadata = self._metadata_kwargs(
+                other=other if isinstance(other, (_FieldBase, SymbolicExpression)) else None
+            )
+            return _wrap_matrix_result(other_expr * self.expr, **metadata)
+        return self._new(self.expr * other_expr, other if isinstance(other, (_FieldBase, SymbolicExpression)) else None)
+    __rmul__ = __mul__
+
+    def __truediv__(self, other):
+        return self._new(self.expr / unwrap(other))
+
+    def __pow__(self, power):
+        return self._new(self.expr ** unwrap(power))
+
+    def __neg__(self):
+        return self._new(-self.expr)
+
+
+class SymbolicVector(_FieldBase):
+    """Column-vector field with geometry preserved through substitution."""
+    _geometry = "vector"
+
+    def __init__(self, expression, *args, name=None, variables=None, parameters=None,
+                 dim=None, entries=None):
+        if isinstance(expression, str):
+            name = name or expression
+            if entries is not None:
+                values = list(entries)
+                if variables is None:
+                    variables = args
+                values = _rebind_entries(values, _as_symbol_tuple(variables))
+            else:
+                if variables is None:
+                    variables = args
+                if dim is None:
+                    raise TypeError("A generated SymbolicVector requires dim=.")
+                variables = _as_symbol_tuple(variables)
+                values = [sp.Function(f"{name}_{i}")(*variables) for i in range(dim)]
+            expression = sp.Matrix(values)
+        elif args:
+            raise TypeError("Unexpected positional arguments after vector expression.")
+        super().__init__(expression, name=name, variables=variables, parameters=parameters)
+        if self.expr.rows == 0:
+            raise ValueError("A SymbolicVector cannot be empty.")
 
     @property
     def shape(self): return self.expr.shape
     @property
     def size(self): return self.expr.rows
+
     @property
-    def T(self): return SymbolicMatrix(self.expr.T, name=self.name)
-    @property
-    def H(self): return SymbolicMatrix(self.expr.conjugate().T, name=self.name)
+    def dimension(self):
+        """Number of components in the column vector."""
+        return self.size
+
     def __len__(self): return self.size
+
+    @property
+    def entries(self):
+        return tuple(self[i] for i in range(self.size))
+
     def __iter__(self):
-        for entry in self.expr:
-            yield SymbolicExpression(entry)
+        for i in range(self.size):
+            yield self[i]
+
+    def component(self, index):
+        """Return one component as a callable SymbolicScalar field."""
+        return self[index]
+
     def __getitem__(self, index):
         if isinstance(index, tuple):
             if len(index) != 2 or index[1] not in (0, -1):
                 raise IndexError("A SymbolicVector has one column.")
             index = index[0]
         value = self.expr[index, 0]
-        if isinstance(value, sp.MatrixBase): return _wrap_matrix_result(value)
-        if isinstance(value, list): return SymbolicVector(value)
-        return SymbolicExpression(value)
+        return _wrap_scalar_entry(
+            value, name=f"{self.name}_{index}" if self.name else None,
+            variables=self.variables, parameters=self.parameters
+        )
+
+    @property
+    def T(self): return SymbolicMatrix(self.expr.T, name=self.name,
+                                        variables=self.variables, parameters=self.parameters)
+    @property
+    def H(self): return SymbolicMatrix(self.expr.conjugate().T, name=self.name,
+                                        variables=self.variables, parameters=self.parameters)
+
     def __add__(self, other):
-        other = unwrap(other)
-        if not isinstance(other, sp.MatrixBase): return NotImplemented
-        if other.shape != self.shape: raise ValueError(f"Vector dimensions do not match: {self.shape} and {other.shape}.")
-        return self._new(self.expr + other)
-    def __radd__(self, other): return self.__add__(other)
+        other_expr = unwrap(other)
+        if not isinstance(other_expr, sp.MatrixBase): return NotImplemented
+        if other_expr.shape != self.shape:
+            raise ValueError(f"Vector dimensions do not match: {self.shape} and {other_expr.shape}.")
+        return self._new(self.expr + other_expr, other if isinstance(other, (_FieldBase, SymbolicExpression)) else None)
+    __radd__ = __add__
+
     def __sub__(self, other):
-        other = unwrap(other)
-        if not isinstance(other, sp.MatrixBase): return NotImplemented
-        if other.shape != self.shape: raise ValueError(f"Vector dimensions do not match: {self.shape} and {other.shape}.")
-        return self._new(self.expr - other)
+        other_expr = unwrap(other)
+        if not isinstance(other_expr, sp.MatrixBase): return NotImplemented
+        if other_expr.shape != self.shape:
+            raise ValueError(f"Vector dimensions do not match: {self.shape} and {other_expr.shape}.")
+        return self._new(self.expr - other_expr, other if isinstance(other, (_FieldBase, SymbolicExpression)) else None)
+
     def __rsub__(self, other):
-        other = unwrap(other)
-        if not isinstance(other, sp.MatrixBase): return NotImplemented
-        if other.shape != self.shape: raise ValueError(f"Vector dimensions do not match: {self.shape} and {other.shape}.")
-        return self._new(other - self.expr)
+        other_expr = unwrap(other)
+        if not isinstance(other_expr, sp.MatrixBase): return NotImplemented
+        if other_expr.shape != self.shape:
+            raise ValueError(f"Vector dimensions do not match: {self.shape} and {other_expr.shape}.")
+        return self._new(other_expr - self.expr, other if isinstance(other, (_FieldBase, SymbolicExpression)) else None)
+
     def __mul__(self, other):
-        other = unwrap(other)
-        if isinstance(other, sp.MatrixBase):
-            # A column vector on the right is another vector: use dot()/outer().
-            if other.cols == 1:
+        other_expr = unwrap(other)
+        if isinstance(other_expr, sp.MatrixBase):
+            if other_expr.cols == 1:
                 raise TypeError("Use dot() or outer() for vector-vector operations.")
-            # A vector on the left denotes a row-vector/matrix product.
-            if other.rows != self.size: raise ValueError(f"Incompatible dimensions for vector-matrix product: {self.shape} and {other.shape}.")
-            return SymbolicVector((self.expr.T * other).T)
-        return self._new(self.expr * other)
-    def __rmul__(self, other):
-        other = unwrap(other)
-        if isinstance(other, sp.MatrixBase): return NotImplemented
-        return self._new(other * self.expr)
+            if other_expr.rows != self.size:
+                raise ValueError("Incompatible vector-matrix dimensions.")
+            metadata = self._metadata_kwargs(
+                other=other if isinstance(other, (_FieldBase, SymbolicExpression)) else None
+            )
+            return SymbolicVector((self.expr.T * other_expr).T, **metadata)
+        return self._new(self.expr * other_expr, other if isinstance(other, (_FieldBase, SymbolicExpression)) else None)
+    __rmul__ = __mul__
+
     def __truediv__(self, scalar):
         scalar = unwrap(scalar)
-        if isinstance(scalar, sp.MatrixBase): raise TypeError("A vector can only be divided by a scalar.")
+        if isinstance(scalar, sp.MatrixBase):
+            raise TypeError("A vector can only be divided by a scalar.")
         return self._new(self.expr / scalar)
+
     def __neg__(self): return self._new(-self.expr)
-    def __matmul__(self, other):
-        other = unwrap(other)
-        if isinstance(other, SymbolicVector) or (isinstance(other, sp.MatrixBase) and other.cols == 1):
-            return self.dot(other)
-        if isinstance(other, sp.MatrixBase): return self * other
-        return self.dot(other)
+
     def dot(self, other):
-        other = _as_column_vector(other)
-        if other.shape != self.shape: raise ValueError(f"Vector dimensions do not match: {self.shape} and {other.shape}.")
-        return SymbolicExpression((self.expr.T * other)[0], name="Dot product")
+        other_expr = _as_column_vector(other)
+        if other_expr.shape != self.shape:
+            raise ValueError("Vector dimensions do not match.")
+        return _wrap_scalar_entry((self.expr.T * other_expr)[0], name="Dot product",
+                                  variables=self.variables)
+
     def inner(self, other):
-        other = _as_column_vector(other)
-        if other.shape != self.shape: raise ValueError(f"Vector dimensions do not match: {self.shape} and {other.shape}.")
-        return SymbolicExpression((self.expr.conjugate().T * other)[0], name="Inner product")
+        other_expr = _as_column_vector(other)
+        if other_expr.shape != self.shape:
+            raise ValueError("Vector dimensions do not match.")
+        return _wrap_scalar_entry((self.expr.conjugate().T * other_expr)[0],
+                                  name="Inner product", variables=self.variables)
+
     def outer(self, other):
-        other = _as_column_vector(other)
-        return SymbolicMatrix(self.expr * other.T, name="Outer product")
+        other_expr = _as_column_vector(other)
+        return SymbolicMatrix(self.expr * other_expr.T, name="Outer product",
+                              variables=self.variables)
+
     def cross(self, other):
-        other = _as_column_vector(other)
-        if self.size != 3 or other.rows != 3: raise ValueError("The cross product is defined only for two 3-dimensional vectors.")
-        return SymbolicVector(self.expr.cross(other), name="Cross product")
-    def norm(self):
-        """Return the Euclidean/Hermitian norm as a scalar expression."""
-        return SymbolicExpression(sp.sqrt(self.inner(self).expr), name="Norm")
-    def normalized(self):
-        return self / self.norm().expr
-    def normalize(self):
-        """Return a normalized copy (does not modify this vector)."""
-        return self.normalized()
+        other_expr = _as_column_vector(other)
+        if self.size != 3 or other_expr.rows != 3:
+            raise ValueError("The cross product is defined only for two 3-dimensional vectors.")
+        return SymbolicVector(self.expr.cross(other_expr), name="Cross product",
+                              variables=self.variables)
+
+    def norm(self): return _wrap_scalar_entry(sp.sqrt(self.inner(self).expr), name="Norm",
+                                              variables=self.variables, parameters=self.parameters)
+    def normalized(self): return self / self.norm().expr
+    def normalize(self): return self.normalized()
     def _pretty(self): return _vector_pretty(self.expr)
     def tolatex(self): return _vector_latex(self.expr)
-    def tonumpy(self, variables=None, modules="numpy"):
-        function = super().tonumpy(variables, modules)
-        def numerical_function(*args): return np.asarray(function(*args), dtype=complex).reshape(-1)
-        return numerical_function
 
 
-class SymbolicMatrix(SymbolicObject):
-    """Wrapper for a general symbolic matrix."""
-    def __init__(self, expression, name=None, variables=None, parameters=None):
-        expression = unwrap(expression)
-        super().__init__(sp.Matrix(expression), name, variables=variables, parameters=parameters)
-    def _new(self, expression):
-        return SymbolicMatrix(expression, name=self.name, **self._metadata_kwargs(expression))
+class SymbolicMatrix(_FieldBase):
+    """Matrix field; entries may be abstract functions or explicit expressions."""
+    _geometry = "matrix"
 
-    def collect(self, variable=None, order="descending", symbols=None,
-                expand_first=False, return_coeffs=False, **kwargs):
-        """Collect every entry using the selected symbol order."""
-        if return_coeffs:
-            raise TypeError("return_coeffs=True is supported for SymbolicExpression, not vectors or matrices.")
-        if variable is not None:
-            if symbols is not None:
-                raise ValueError("Pass either 'variable' or 'symbols', not both.")
-            symbols = variable
-        selected = _collection_symbols(self, symbols)
-        collected = self.expr.applyfunc(
-            lambda entry: _collect_expression(
-                entry, selected, order=order,
-                expand_first=expand_first, **kwargs
-            )
-        )
-        return self._new(collected)
+    def __init__(self, expression, *args, name=None, variables=None, parameters=None,
+                 rows=None, cols=None, entries=None):
+        if isinstance(expression, str):
+            name = name or expression
+            if entries is None and args and isinstance(args[0], (list, tuple, sp.MatrixBase)):
+                entries, args = args[0], args[1:]
+            if rows is None and cols is None and len(args) >= 2 and all(
+                isinstance(x, (int, np.integer)) for x in args[:2]
+            ):
+                rows, cols, args = int(args[0]), int(args[1]), args[2:]
+            if variables is None:
+                variables = args
+            if entries is not None:
+                matrix = sp.Matrix(unwrap(entries))
+                if rows is not None and matrix.rows != rows:
+                    raise ValueError("The supplied entries do not match rows.")
+                if cols is not None and matrix.cols != cols:
+                    raise ValueError("The supplied entries do not match cols.")
+                values = _rebind_entries(list(matrix), _as_symbol_tuple(variables))
+                expression = sp.Matrix(matrix.rows, matrix.cols, values)
+            else:
+                if rows is None or cols is None:
+                    raise TypeError("A generated SymbolicMatrix requires rows= and cols=.")
+                variables = _as_symbol_tuple(variables)
+                expression = sp.Matrix(rows, cols, lambda i, j:
+                    sp.Function(f"{name}_{i}{j}")(*variables))
+        elif args:
+            raise TypeError("Unexpected positional arguments after matrix expression.")
+        super().__init__(expression, name=name, variables=variables, parameters=parameters)
 
     @property
     def shape(self): return self.expr.shape
+    @property
+    def entries(self):
+        return tuple(tuple(self[i, j] for j in range(self.expr.cols))
+                     for i in range(self.expr.rows))
     @property
     def T(self): return self._new(self.expr.T)
     @property
     def H(self): return self._new(self.expr.conjugate().T)
     @property
     def det(self):
-        if self.expr.rows != self.expr.cols: raise ValueError("Determinant is defined only for square matrices.")
-        return SymbolicExpression(self.expr.det(), name="Determinant")
+        if self.expr.rows != self.expr.cols:
+            raise ValueError("Determinant is defined only for square matrices.")
+        return _wrap_scalar_entry(self.expr.det(), name="Determinant",
+                                  variables=self.variables, parameters=self.parameters)
     @property
     def inv(self):
-        if self.expr.rows != self.expr.cols: raise ValueError("Inverse is defined only for square matrices.")
+        if self.expr.rows != self.expr.cols:
+            raise ValueError("Inverse is defined only for square matrices.")
         return self._new(self.expr.inv())
     @property
     def trace(self):
-        if self.expr.rows != self.expr.cols: raise ValueError("Trace is defined only for square matrices.")
-        return SymbolicExpression(sp.trace(self.expr), name="Trace")
-    def element(self, i, j): return SymbolicExpression(self.expr[i, j])
+        if self.expr.rows != self.expr.cols:
+            raise ValueError("Trace is defined only for square matrices.")
+        return _wrap_scalar_entry(sp.trace(self.expr), name="Trace",
+                                  variables=self.variables, parameters=self.parameters)
+    def component(self, i, j):
+        """Return one matrix component as a callable SymbolicScalar field."""
+        return self[i, j]
+
+    def element(self, i, j): return self[i, j]
     def __getitem__(self, key):
         value = self.expr[key]
-        if isinstance(value, sp.MatrixBase): return _wrap_matrix_result(value)
-        if isinstance(value, list): return SymbolicVector(value)
-        return SymbolicExpression(value)
+        if isinstance(value, sp.MatrixBase):
+            return _wrap_matrix_result(
+                value, variables=self.variables, parameters=self.parameters
+            )
+        return _wrap_scalar_entry(value, variables=self.variables, parameters=self.parameters)
     def __setitem__(self, key, value):
         self.expr[key] = unwrap(value)
+
     def __add__(self, other):
-        other = unwrap(other)
-        if isinstance(other, sp.MatrixBase):
-            if other.shape != self.shape: raise ValueError(f"Matrix dimensions do not match: {self.shape} and {other.shape}.")
-            return self._new(self.expr + other)
-        return NotImplemented
-    def __radd__(self, other): return self.__add__(other)
+        other_expr = unwrap(other)
+        if not isinstance(other_expr, sp.MatrixBase): return NotImplemented
+        if other_expr.shape != self.shape:
+            raise ValueError(f"Matrix dimensions do not match: {self.shape} and {other_expr.shape}.")
+        return self._new(self.expr + other_expr, other if isinstance(other, (_FieldBase, SymbolicExpression)) else None)
+    __radd__ = __add__
+
     def __sub__(self, other):
-        other = unwrap(other)
-        if isinstance(other, sp.MatrixBase):
-            if other.shape != self.shape: raise ValueError(f"Matrix dimensions do not match: {self.shape} and {other.shape}.")
-            return self._new(self.expr - other)
-        return NotImplemented
+        other_expr = unwrap(other)
+        if not isinstance(other_expr, sp.MatrixBase): return NotImplemented
+        if other_expr.shape != self.shape:
+            raise ValueError(f"Matrix dimensions do not match: {self.shape} and {other_expr.shape}.")
+        return self._new(self.expr - other_expr, other if isinstance(other, (_FieldBase, SymbolicExpression)) else None)
+
     def __rsub__(self, other):
-        other = unwrap(other)
-        if isinstance(other, sp.MatrixBase):
-            if other.shape != self.shape: raise ValueError(f"Matrix dimensions do not match: {self.shape} and {other.shape}.")
-            return self._new(other - self.expr)
-        return NotImplemented
+        other_expr = unwrap(other)
+        if not isinstance(other_expr, sp.MatrixBase): return NotImplemented
+        if other_expr.shape != self.shape:
+            raise ValueError(f"Matrix dimensions do not match: {self.shape} and {other_expr.shape}.")
+        return self._new(other_expr - self.expr, other if isinstance(other, (_FieldBase, SymbolicExpression)) else None)
+
     def __mul__(self, other):
-        other = unwrap(other)
-        if isinstance(other, sp.MatrixBase):
-            if self.expr.cols != other.rows: raise ValueError(f"Incompatible matrix dimensions: {self.shape} and {other.shape}.")
-            return _wrap_matrix_result(self.expr * other)
-        return self._new(self.expr * other)
+        other_expr = unwrap(other)
+        if isinstance(other_expr, sp.MatrixBase):
+            if self.expr.cols != other_expr.rows:
+                raise ValueError("Incompatible matrix dimensions.")
+            result = self.expr * other_expr
+            other_field = other if isinstance(other, (_FieldBase, SymbolicExpression)) else None
+
+            # Preserve a physics-specific square-matrix subclass when the
+            # product has the same square geometry as the left operand.
+            # Matrix-vector products and geometry-changing products retain the
+            # generic vector/matrix wrappers instead.
+            if result.shape == self.shape and result.rows == result.cols:
+                return self._new(result, other_field)
+
+            metadata = self._metadata_kwargs(other=other_field)
+            if result.cols == 1:
+                return SymbolicVector(result, **metadata)
+            return SymbolicMatrix(result, **metadata)
+        return self._new(self.expr * other_expr, other if isinstance(other, (_FieldBase, SymbolicExpression)) else None)
+
     def __rmul__(self, other):
-        other = unwrap(other)
-        if isinstance(other, sp.MatrixBase):
-            if other.cols != self.expr.rows: raise ValueError(f"Incompatible matrix dimensions: {other.shape} and {self.shape}.")
-            return _wrap_matrix_result(other * self.expr)
-        return self._new(other * self.expr)
+        other_expr = unwrap(other)
+        if isinstance(other_expr, sp.MatrixBase):
+            if other_expr.cols != self.expr.rows:
+                raise ValueError("Incompatible matrix dimensions.")
+            result = other_expr * self.expr
+            metadata = self._metadata_kwargs(
+                other=other if isinstance(other, (_FieldBase, SymbolicExpression)) else None
+            )
+            return _wrap_matrix_result(result, **metadata)
+        return self._new(other_expr * self.expr)
+
     def __matmul__(self, other): return self.__mul__(other)
     def __rmatmul__(self, other): return self.__rmul__(other)
     def __truediv__(self, scalar):
         scalar = unwrap(scalar)
-        if isinstance(scalar, sp.MatrixBase): raise TypeError("A matrix can only be divided by a scalar.")
+        if isinstance(scalar, sp.MatrixBase):
+            raise TypeError("A matrix can only be divided by a scalar.")
         return self._new(self.expr / scalar)
     def __neg__(self): return self._new(-self.expr)
     @property
     def rank(self): return self.expr.rank()
     def nullspace(self):
-        """Return a list of SymbolicVector objects spanning the nullspace."""
-        return [SymbolicVector(vector) for vector in self.expr.nullspace()]
-    def eigenvals(self):
-        raise NotImplementedError("Eigenvalue support is reserved for a future implementation.")
-    def eigenvects(self):
-        raise NotImplementedError("Eigenvector support is reserved for a future implementation.")
-    def diagonalize(self):
-        raise NotImplementedError("Matrix diagonalization is reserved for a future implementation.")
+        return [SymbolicVector(v, variables=self.variables, parameters=self.parameters)
+                for v in self.expr.nullspace()]
+    def eigenvals(self): raise NotImplementedError("Eigenvalue support is reserved for a future implementation.")
+    def eigenvects(self): raise NotImplementedError("Eigenvector support is reserved for a future implementation.")
+    def diagonalize(self): raise NotImplementedError("Matrix diagonalization is reserved for a future implementation.")
     def diagonal(self):
-        return SymbolicSet({i: self.expr[i, i] for i in range(min(self.shape))}, name="Diagonal")
+        return SymbolicSet({i: self.expr[i, i] for i in range(min(self.shape))},
+                           name="Diagonal", variables=self.variables,
+                           parameters=self.parameters)
     def _pretty(self): return sp.pretty(self.expr, use_unicode=True)
     def tolatex(self): return sp.latex(self.expr)
-    def tonumpy(self, variables=None, modules="numpy"):
-        function = super().tonumpy(variables, modules)
-        def numerical_function(*args): return np.asarray(function(*args), dtype=complex)
-        return numerical_function
 
 
 class SymbolicSet:
-    """Collection of named or indexed scalar symbolic expressions."""
+    """Heterogeneous, geometry-preserving collection of symbolic fields."""
     def __init__(self, expressions, name=None, variables=None, parameters=None):
-        self.expressions = {key: sp.sympify(unwrap(value)) for key, value in expressions.items()}
-        if any(isinstance(v, sp.MatrixBase) for v in self.expressions.values()):
-            raise TypeError("SymbolicSet stores scalar expressions, not vectors or matrices.")
+        self.expressions = {}
+        for key, value in expressions.items():
+            if isinstance(value, (_FieldBase, SymbolicExpression, SymbolicSet)):
+                self.expressions[key] = value
+            elif isinstance(value, sp.MatrixBase):
+                self.expressions[key] = SymbolicVector(value) if value.cols == 1 else SymbolicMatrix(value)
+            elif sp.sympify(value).atoms(sp.core.function.AppliedUndef):
+                self.expressions[key] = SymbolicScalar(value)
+            else:
+                self.expressions[key] = SymbolicExpression(value)
         self.name = name
-        available = _free_symbols(self.expressions)
+        available = self.symbols
+        inferred_variables = []
+        inferred_parameters = []
+        for value in self.expressions.values():
+            for variable in getattr(value, "variables", ()):
+                if variable not in inferred_variables:
+                    inferred_variables.append(variable)
+            for parameter in getattr(value, "parameters", ()):
+                if parameter not in inferred_parameters:
+                    inferred_parameters.append(parameter)
+        if variables is None:
+            variables = tuple(inferred_variables)
+        if parameters is None:
+            parameters = tuple(p for p in inferred_parameters if p not in _as_symbol_tuple(variables))
+        available.update(_as_symbol_tuple(variables))
+        available.update(_as_symbol_tuple(parameters))
         self._variables = _normalize_symbol_group(variables, available, "variables")
         self._parameters = _normalize_symbol_group(parameters, available, "parameters")
+        self._variable_order = _as_symbol_tuple(variables)
         overlap = self._variables & self._parameters
         if overlap:
             raise ValueError(f"Symbols cannot be both variables and parameters: {overlap}.")
+
     @property
     def expr(self): return self.expressions
     @property
-    def symbols(self): return _free_symbols(self.expressions)
+    def symbols(self):
+        result = set()
+        for value in self.expressions.values():
+            result.update(value.symbols if hasattr(value, "symbols") else _free_symbols(value.expr))
+        return result
     @property
-    def variables(self): return tuple(sorted(self._variables, key=lambda symbol: symbol.name))
+    def variables(self): return self._variable_order
     @property
-    def parameters(self): return tuple(sorted(self._parameters, key=lambda symbol: symbol.name))
-    def set_variables(self, variables, classify_remaining=True):
-        """Set variables and, by default, classify all remaining symbols as parameters."""
-        available = self.symbols
-        new_variables = _normalize_symbol_group(variables, available, "variables")
-        self._variables = new_variables
-        if classify_remaining:
-            self._parameters = available - new_variables
-        else:
-            self._parameters.difference_update(new_variables)
-        return self
-    def set_parameters(self, parameters):
-        available = self.symbols
-        new_parameters = _normalize_symbol_group(parameters, available, "parameters")
-        self._parameters = new_parameters
-        self._variables.difference_update(new_parameters)
-        return self
-    def set_symbol_groups(self, variables=None, parameters=None):
-        new_variables = _normalize_symbol_group(variables, self.symbols, "variables")
-        new_parameters = _normalize_symbol_group(parameters, self.symbols, "parameters")
-        overlap = new_variables & new_parameters
-        if overlap:
-            raise ValueError(f"Symbols cannot be both variables and parameters: {overlap}.")
-        self._variables, self._parameters = new_variables, new_parameters
-        return self
-    def unclassified_symbols(self):
-        return tuple(sorted(self.symbols - self._variables - self._parameters,
-                            key=lambda symbol: symbol.name))
-    def __getitem__(self, key):
-        expression = self.expressions[key]
-        available = expression.free_symbols
-        return SymbolicExpression(
-            expression, name=str(key),
-            variables=self._variables & available,
-            parameters=self._parameters & available,
-        )
+    def parameters(self): return tuple(sorted(self._parameters, key=lambda x: x.name))
+    def __getitem__(self, key): return self.expressions[key]
     def __iter__(self): return iter(self.expressions)
     def __len__(self): return len(self.expressions)
     def keys(self): return self.expressions.keys()
     def values(self): return self.expressions.values()
     def items(self): return self.expressions.items()
-    def _new(self, expressions):
-        available = _free_symbols(expressions)
-        return self.__class__(
-            expressions, name=self.name,
-            variables=self._variables & available,
-            parameters=self._parameters & available,
-        )
-    def _binary(self, other, operation):
-        other = unwrap(other)
+
+    def _new(self, expressions, other=None):
+        variables = list(self._variable_order)
+        parameters = list(self._parameters)
         if isinstance(other, SymbolicSet):
-            if self.expressions.keys() != other.expressions.keys(): raise ValueError("SymbolicSet operations require identical keys.")
-            return self._new({k: operation(v, other.expressions[k]) for k, v in self.expressions.items()})
+            variables.extend(v for v in other._variable_order if v not in variables)
+            parameters.extend(p for p in other._parameters if p not in parameters)
+        overlap = set(variables) & set(parameters)
+        parameters = [p for p in parameters if p not in overlap]
+        return SymbolicSet(expressions, name=self.name,
+                           variables=tuple(variables), parameters=tuple(parameters))
+
+    def sub(self, substitutions, simultaneous=True):
+        mapping = {unwrap(key): unwrap(value) for key, value in substitutions.items()}
+        result = {}
+        for key, value in self.expressions.items():
+            if hasattr(value, "sub"):
+                result[key] = value.sub(mapping, simultaneous=simultaneous)
+            else:
+                result[key] = value
+        updated = self._new(result)
+        return _update_substituted_metadata(updated, mapping)
+
+    substitute = sub
+
+    def with_variables(self, *variables):
+        return self._new({
+            key: value.with_variables(*variables) if hasattr(value, "with_variables") else value
+            for key, value in self.expressions.items()
+        })
+
+    def _binary(self, other, operation):
+        if isinstance(other, SymbolicSet):
+            if self.expressions.keys() != other.expressions.keys():
+                raise ValueError("SymbolicSet operations require identical keys.")
+            return self._new({k: operation(v, other.expressions[k])
+                              for k, v in self.expressions.items()}, other=other)
         return self._new({k: operation(v, other) for k, v in self.expressions.items()})
+
     def __add__(self, other): return self._binary(other, lambda a, b: a + b)
-    def __radd__(self, other): return self.__add__(other)
+    __radd__ = __add__
     def __sub__(self, other): return self._binary(other, lambda a, b: a - b)
-    def __rsub__(self, other): return self._binary(other, lambda a, b: b - a)
     def __mul__(self, other): return self._binary(other, lambda a, b: a * b)
-    def __rmul__(self, other): return self.__mul__(other)
+    __rmul__ = __mul__
     def __truediv__(self, other): return self._binary(other, lambda a, b: a / b)
     def __neg__(self): return self._new({k: -v for k, v in self.expressions.items()})
-    def sub(self, substitutions, simultaneous=True):
-        substitutions = {unwrap(k): unwrap(v) for k, v in substitutions.items()}
-        return self._new({k: v.subs(substitutions, simultaneous=simultaneous) for k, v in self.expressions.items()})
+
     def simplify(self, method="simplify"):
-        methods = {"simplify": sp.simplify, "factor": sp.factor, "expand": sp.expand,
-                   "cancel": sp.cancel, "together": sp.together}
-        if method not in methods: raise ValueError(f"Unknown simplification method {method!r}. Choose from {tuple(methods)}.")
-        return self._new({k: methods[method](v) for k, v in self.expressions.items()})
+        return self._new({k: v.simplify(method) if hasattr(v, "simplify") else v
+                          for k, v in self.expressions.items()})
 
     def collect(self, variable=None, order="descending", symbols=None,
                 expand_first=False, return_coeffs=False, **kwargs):
-        """Collect each stored expression or return coefficients for each key."""
-        if variable is not None:
-            if symbols is not None:
-                raise ValueError("Pass either 'variable' or 'symbols', not both.")
-            symbols = variable
         if return_coeffs:
-            if order is None:
-                raise ValueError("return_coeffs=True requires order='ascending' or 'descending'.")
-            selected = _collection_symbols(self, symbols)
-            if symbols is None:
-                generators = sorted(selected, key=lambda symbol: symbol.name)
-            else:
-                normalized = unwrap(symbols)
-                generators = [normalized] if isinstance(normalized, sp.Symbol) else [unwrap(item) for item in normalized]
-            return {
-                key: [SymbolicExpression(value) for value in _polynomial_coefficients(expression, generators, order)]
-                for key, expression in self.expressions.items()
-            }
-        selected = _collection_symbols(self, symbols)
-        collected = {
-            key: _collect_expression(
-                expression, selected, order=order,
-                expand_first=expand_first, **kwargs
-            )
-            for key, expression in self.expressions.items()
-        }
-        return self._new(collected)
+            return {k: v.collect(variable=variable, order=order, symbols=symbols,
+                                 expand_first=expand_first, return_coeffs=True, **kwargs)
+                    for k, v in self.expressions.items()}
+        return self._new({k: v.collect(variable=variable, order=order, symbols=symbols,
+                                       expand_first=expand_first, **kwargs)
+                          if hasattr(v, "collect") else v
+                          for k, v in self.expressions.items()})
 
-    def group_by(self, variable, expand_first=True):
-        """Backward-compatible alias for collecting by one variable."""
-        return self.collect(variable=variable, expand_first=expand_first)
+    def group_by(self, variable, expand_first=True, **kwargs):
+        """Collect stored expressions by powers of ``variable``.
+
+        Entries that do not contain the requested variable are left
+        unchanged. Collection keys, wrapper types, and metadata are retained.
+        """
+        selected = _as_symbol_tuple(variable)
+        if not selected or any(not isinstance(item, sp.Symbol) for item in selected):
+            raise TypeError("variable must be a SymPy Symbol or an iterable of symbols.")
+
+        result = {}
+        for key, value in self.expressions.items():
+            available = getattr(value, "symbols", _free_symbols(value.expr))
+            if not set(selected).intersection(available):
+                result[key] = value
+            elif hasattr(value, "collect"):
+                result[key] = value.collect(
+                    variable=variable,
+                    expand_first=expand_first,
+                    **kwargs,
+                )
+            else:
+                result[key] = value
+        return self._new(result)
 
     def display(self, use_latex=False):
-        if self.name: print(f"\n{self.name}\n{'=' * len(self.name)}")
-        for key, value in self.expressions.items(): print(f"\n{key}:\n{sp.latex(value) if use_latex else sp.pretty(value, use_unicode=True)}")
+        if self.name:
+            print(f"\n{self.name}\n{'=' * len(self.name)}")
+        for key, value in self.expressions.items():
+            expression = value.expr if hasattr(value, "expr") else value
+            print(f"\n{key}:\n{sp.latex(expression) if use_latex else sp.pretty(expression, use_unicode=True)}")
         return self
-    def tolatex(self): return {k: sp.latex(v) for k, v in self.expressions.items()}
+
+    def tolatex(self):
+        return {k: sp.latex(v.expr if hasattr(v, "expr") else v)
+                for k, v in self.expressions.items()}
+
     def tonumpy(self, variables=None, modules="numpy"):
-        return {k: SymbolicExpression(v).tonumpy(variables, modules) for k, v in self.expressions.items()}
+        return {k: v.tonumpy(variables, modules) for k, v in self.expressions.items()}
+
     def __repr__(self): return f"SymbolicSet({self.expressions})"
 
 

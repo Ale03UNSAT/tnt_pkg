@@ -1,10 +1,4 @@
-
-"""Symbolic dynamical matrices.
-
-This module defines :class:`DynamicalMatrix`, a physics-specific wrapper
-around :class:`~tntlib.symbolic.expressions.SymbolicMatrix`.
-It contains no solver implementation.
-"""
+"""Symbolic dynamical matrices."""
 
 from __future__ import annotations
 
@@ -12,26 +6,21 @@ import sympy as sp
 
 from .expressions import SymbolicMatrix, unwrap
 
-
 class DynamicalMatrix(SymbolicMatrix):
     """Square symbolic matrix describing the linear dynamics of a system.
 
-    Parameters
-    ----------
-    expression : sympy matrix-like or SymbolicMatrix
-        Matrix representing the dynamical operator.
-    name : str, optional
-        Display name. Defaults to ``"Dynamical matrix"``.
-    variables : Symbol or iterable, optional
-        Independent variables used in the matrix.
-    parameters : Symbol or iterable, optional
-        Parameters appearing in the matrix.
+    It accepts either an existing matrix expression or the field-style
+    construction supported by :class:`SymbolicMatrix`.
 
-    Notes
-    -----
-    The class validates that the matrix is non-empty and square.
-    It does not impose stability, reality, or diagonalizability
-    constraints. Those belong to the relevant analysis or solver.
+    Examples
+    --------
+    Explicit matrix::
+
+        A = DynamicalMatrix([[a, b], [c, d]], variables=(k,))
+
+    Generated abstract matrix::
+
+        A = DynamicalMatrix("A", rows=2, cols=2, variables=(k, t))
     """
 
     def __init__(
@@ -40,31 +29,34 @@ class DynamicalMatrix(SymbolicMatrix):
         name=None,
         variables=None,
         parameters=None,
+        *,
+        rows=None,
+        cols=None,
+        entries=None,
     ):
-        matrix = sp.Matrix(unwrap(expression))
-
-        if matrix.rows == 0 or matrix.cols == 0:
-            raise ValueError("A DynamicalMatrix cannot be empty.")
-
-        if matrix.rows != matrix.cols:
-            raise ValueError(
-                "A DynamicalMatrix must be square; "
-                f"received shape {matrix.shape}."
-            )
-
+        # SymbolicMatrix handles both generated fields and explicit matrices.
         super().__init__(
-            matrix,
-            name="Dynamical matrix" if name is None else name,
+            expression,
+            name="Dynamical matrix" if name is None and not isinstance(expression, str)
+                 else name,
             variables=variables,
             parameters=parameters,
+            rows=rows,
+            cols=cols,
+            entries=entries,
         )
 
-    def _new(self, expression):
-        return DynamicalMatrix(
-            expression,
-            name=self.name,
-            **self._metadata_kwargs(expression),
-        )
+        if self.expr.rows == 0 or self.expr.cols == 0:
+            raise ValueError("A DynamicalMatrix cannot be empty.")
+        if self.expr.rows != self.expr.cols:
+            raise ValueError(
+                "A DynamicalMatrix must be square; "
+                f"received shape {self.expr.shape}."
+            )
+
+    def _new(self, expression, other=None):
+        metadata = self._metadata_kwargs(expression, other)
+        return DynamicalMatrix(expression, name=self.name, **metadata)
 
     @property
     def dimension(self) -> int:

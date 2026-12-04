@@ -4,29 +4,20 @@ from __future__ import annotations
 
 import sympy as sp
 
-from .expressions import SymbolicExpression, SymbolicMatrix, unwrap
-
+from .expressions import (
+    SymbolicExpression,
+    SymbolicMatrix,
+    SymbolicScalar,
+    unwrap,
+)
 
 class CorrelationMatrix(SymbolicMatrix):
-    r"""Square symbolic matrix of pair correlations.
+    """Square symbolic matrix of pair correlations.
 
-    Parameters
-    ----------
-    expression : sympy matrix-like or SymbolicMatrix
-        Matrix containing correlation functions or moments.
-    name : str, optional
-        Display name. Defaults to ``"Correlation matrix"``.
-    variables : Symbol or iterable, optional
-        Independent variables appearing in the matrix.
-    parameters : Symbol or iterable, optional
-        Parameters appearing in the matrix.
-
-    Notes
-    -----
-    The class validates that the matrix is non-empty and square. It does not
-    impose Hermiticity or positive semidefiniteness because these properties
-    depend on the precise definition (equal-time, unequal-time, Fourier-space,
-    etc.) and on assumptions about the symbolic entries.
+    The matrix can contain abstract correlation functions or explicit
+    expressions. Hermiticity and positive-semidefiniteness are not imposed
+    automatically because they depend on the precise correlation definition
+    and on assumptions about the entries.
     """
 
     def __init__(
@@ -35,31 +26,33 @@ class CorrelationMatrix(SymbolicMatrix):
         name=None,
         variables=None,
         parameters=None,
+        *,
+        rows=None,
+        cols=None,
+        entries=None,
     ):
-        matrix = sp.Matrix(unwrap(expression))
-
-        if matrix.rows == 0 or matrix.cols == 0:
-            raise ValueError("A CorrelationMatrix cannot be empty.")
-
-        if matrix.rows != matrix.cols:
-            raise ValueError(
-                "CorrelationMatrix must be square; "
-                f"received shape {matrix.shape}."
-            )
-
         super().__init__(
-            matrix,
-            name="Correlation matrix" if name is None else name,
+            expression,
+            name="Correlation matrix" if name is None and not isinstance(expression, str)
+                 else name,
             variables=variables,
             parameters=parameters,
+            rows=rows,
+            cols=cols,
+            entries=entries,
         )
 
-    def _new(self, expression):
-        return CorrelationMatrix(
-            expression,
-            name=self.name,
-            **self._metadata_kwargs(expression),
-        )
+        if self.expr.rows == 0 or self.expr.cols == 0:
+            raise ValueError("A CorrelationMatrix cannot be empty.")
+        if self.expr.rows != self.expr.cols:
+            raise ValueError(
+                "A CorrelationMatrix must be square; "
+                f"received shape {self.expr.shape}."
+            )
+
+    def _new(self, expression, other=None):
+        metadata = self._metadata_kwargs(expression, other)
+        return CorrelationMatrix(expression, name=self.name, **metadata)
 
     @property
     def dimension(self) -> int:
@@ -67,22 +60,24 @@ class CorrelationMatrix(SymbolicMatrix):
         return self.expr.rows
 
     def structure_factor(self, i, j=None, name=None):
-        """Return one matrix entry as a :class:`SymbolicExpression`.
+        """Return one correlation entry as a scalar field or expression.
 
         If ``j`` is omitted, the diagonal entry ``(i, i)`` is returned.
-        The returned scalar inherits the variable/parameter classifications
-        relevant to that entry.
+        Abstract function entries remain ``SymbolicScalar`` objects; explicit
+        entries are returned as ``SymbolicExpression`` objects.
         """
         if j is None:
             j = i
 
         expression = self.expr[i, j]
-        return SymbolicExpression(
-            expression,
-            name=(
-                f"Structure factor ({i}, {j})"
-                if name is None
-                else name
-            ),
-            **self._metadata_kwargs(expression),
+        scalar_name = (
+            f"Structure factor ({i}, {j})" if name is None else name
         )
+        metadata = {
+            "variables": self.variables,
+            "parameters": self.parameters,
+        }
+
+        if expression.atoms(sp.core.function.AppliedUndef):
+            return SymbolicScalar(expression, name=scalar_name, **metadata)
+        return SymbolicExpression(expression, name=scalar_name, **metadata)

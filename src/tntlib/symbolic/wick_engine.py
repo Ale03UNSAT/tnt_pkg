@@ -1,28 +1,23 @@
-"""Gaussian Wick-contraction engine for scalar and vector noise fields.
+"""Gaussian Wick-contraction engine for the TNT symbolic field API.
 
-Noise fields are defined in :mod:`noise`. This module evaluates Gaussian
-expectations using registered two-point covariances. Propagator definitions
-and symmetry rewriting are intentionally kept separate.
-
-The engine supports commuting classical Gaussian fields, scalar and
-component-resolved vector noise, optional nonzero means, and symbolic
-covariances. A covariance matrix can be registered in one operation.
+The engine contracts registered :class:`NoiseField` instances. Noise values
+are ordinary ``SymbolicScalar``/``SymbolicVector`` wrappers whose underlying
+SymPy function calls identify their noise source. Propagators and propagator
+symmetries are deliberately independent of Gaussian noise contractions.
 """
 
 from __future__ import annotations
-
-from functools import lru_cache
 
 import sympy as sp
 
 from .expressions import (
     SymbolicExpression,
+    SymbolicScalar,
     SymbolicVector,
     SymbolicMatrix,
-    SymbolicObject,
     unwrap,
 )
-from .noise import Noise
+from .noise_field import NoiseField
 
 
 def _scalar(value, label="value"):
@@ -37,51 +32,47 @@ def _scalar(value, label="value"):
 
 
 def _rewrap_matrix(original, result):
-    """Preserve wrapper identity and distinguish row/column vectors."""
-    if isinstance(original, SymbolicVector):
-        return SymbolicVector(result, name=original.name)
-    if isinstance(original, SymbolicMatrix):
+    """Preserve TNT matrix geometry, subclass, name, and symbol metadata."""
+    if isinstance(original, (SymbolicVector, SymbolicMatrix)):
         return original._new(result)
-    if isinstance(original, SymbolicObject):
-        if result.rows == 1 or result.cols == 1:
-            return SymbolicVector(result, name=original.name)
-        return SymbolicMatrix(result, name=original.name)
+
     if result.rows == 1 or result.cols == 1:
         return SymbolicVector(result)
     return SymbolicMatrix(result)
 
 
 class WickEngine:
-    """Evaluate expectations of expressions in registered Gaussian fields.
+    """Evaluate Gaussian expectations of registered scalar/vector noise.
 
     Parameters
     ----------
     field_name : str, default ``"Psi"``
-        Backward-compatible name for a default scalar field function.
-    noise : Noise, optional
-        Register a scalar or vector ``Noise`` object as the primary field.
+        Optional fallback scalar SymPy function used by ``field_at`` when no
+        ``NoiseField`` is supplied. For the new API, prefer ``noise=...``.
+    noise : NoiseField, optional
+        Register a scalar or vector noise source as the primary field.
 
     Notes
     -----
-    For scalar noise, register a contraction directly::
+    A scalar noise contraction can be registered explicitly::
 
-        xi = Noise("xi")
+        xi = NoiseField("xi")
         wick = WickEngine(noise=xi)
         wick.add_contraction(xi(t), xi(s), C)
 
-    For vector noise, register its covariance matrix::
+    For vector noise, register a component covariance matrix::
 
-        xi = Noise("xi", vector=True, dimension=2)
+        xi = NoiseField("xi", vector=True, dimension=2)
         wick = WickEngine(noise=xi)
-        wick.add_covariance(xi, C)  # <xi_a xi_b> = C[a, b]
+        wick.add_covariance(xi, C, t)
 
-    The covariance-matrix helper uses the same additional field arguments
-    on both sides. For unequal-time or otherwise argument-dependent
-    covariances, use ``add_contraction`` for each component pair.
+    The matrix helper registers ``<xi_i(t) xi_j(t)>_c = C[i, j]``.
+    For unequal arguments on the two noise factors, register each component
+    pair with ``add_contraction``.
 
-    ``Noise.mean`` is interpreted as the Gaussian mean. If it is omitted,
-    the field is assumed to be centered. Registered contractions represent
-    covariances of the centered fluctuations.
+    ``NoiseField.mean`` supplies the Gaussian mean. If it is omitted, the
+    engine treats the field as centered. Registered contractions are centered
+    covariances, not raw second moments.
     """
 
     def __init__(self, field_name="Psi", noise=None):
@@ -90,41 +81,49 @@ class WickEngine:
         self._cache = {}
 
         if noise is not None:
-            if not isinstance(noise, Noise):
-                raise TypeError("noise must be a Noise instance.")
+            if not isinstance(noise, NoiseField):
+                raise TypeError("noise must be a NoiseField instance.")
             self.register_noise(noise)
             self.field = noise.function
         else:
             if not isinstance(field_name, str) or not field_name:
                 raise ValueError("field_name must be a non-empty string.")
             self.field = sp.Function(field_name)
+            # None marks the legacy, generic scalar field (not a NoiseField).
             self.fields[self.field] = None
 
     def register_noise(self, noise):
-        """Register a ``Noise`` field with this engine."""
-        if not isinstance(noise, Noise):
-            raise TypeError("Expected a Noise instance.")
+        """Register a ``NoiseField`` source with this engine."""
+        if not isinstance(noise, NoiseField):
+            raise TypeError("Expected a NoiseField instance.")
 
-        existing = self.fields.get(noise.function)
-        if (
-            noise.function in self.fields
-            and existing is not None
-            and existing is not noise
-        ):
+        function = noise.function
+        existing = self.fields.get(function)
+        if function in self.fields and existing is not None and existing is not noise:
             raise ValueError(
-                f"A field named {noise.name!r} is already registered."
+                f"A noise field named {noise.name!r} is already registered. "
+                "Use distinct names for statistically distinct sources."
             )
 
-        self.fields[noise.function] = noise
+        # A SymPy Function is cached by name; guard against an overwritten
+        # source marker when a same-named NoiseField was constructed elsewhere.
+        source = getattr(function, "_noise_field", None)
+        if source is not noise:
+            raise ValueError(
+                f"The SymPy function for {noise.name!r} is associated with a "
+                "different NoiseField. Use a distinct name."
+            )
+
+        self.fields[function] = noise
         if len(self.fields) == 1:
-            self.field = noise.function
+            self.field = function
         self._cache.clear()
         return self
 
     def field_at(self, *args):
         """Construct a value of the primary registered field."""
         noise = self.fields.get(self.field)
-        if isinstance(noise, Noise):
+        if isinstance(noise, NoiseField):
             return noise(*args)
         return self.field(*[_scalar(arg, "field argument") for arg in args])
 
@@ -138,19 +137,30 @@ class WickEngine:
     def _is_registered_field(self, value):
         return getattr(value, "func", None) in self.fields
 
+    @staticmethod
+    def _is_noise_call(value):
+        return getattr(getattr(value, "func", None), "_noise_field", None) is not None
+
     def _registered_calls(self, expression):
         """Find all registered field calls occurring anywhere in expression."""
         return {
             atom
             for atom in expression.atoms(sp.Function)
-            if atom.func in self.fields
+            if self._is_registered_field(atom)
+        }
+
+    def _unregistered_noise_calls(self, expression):
+        """Find NoiseField calls that have not been registered in this engine."""
+        return {
+            atom
+            for atom in expression.atoms(sp.Function)
+            if self._is_noise_call(atom) and not self._is_registered_field(atom)
         }
 
     def add_contraction(self, field1, field2, covariance):
-        """Register the centered covariance ``<field1 fluctuation * field2 fluctuation>``.
+        """Register a centered covariance between two noise-field evaluations.
 
-        The two field calls must belong to fields registered with this engine.
-        Classical fields commute, so the pair is stored without an ordering.
+        Classical noise fields commute, so the pair is stored without ordering.
         """
         field1 = sp.sympify(unwrap(field1))
         field2 = sp.sympify(unwrap(field2))
@@ -171,27 +181,32 @@ class WickEngine:
         return self
 
     def add_covariance_matrix(self, noise, covariance, *field_args, args=None):
-        r"""Register all component contractions from a covariance matrix.
+        r"""Register component contractions from a vector-noise covariance.
 
-        For a vector ``Noise`` field this registers
-
-        .. math:: \langle \xi_a(\mathbf{x})\xi_b(\mathbf{x})\rangle_c
-                  = C_{ab}
-
-        for every component pair ``(a, b)``. Any additional arguments are
-        passed identically to both field components, e.g. ``t`` in
-        ``xi(a, t)``. The matrix must be square and symmetric.
+        Registers ``<xi_i(args) xi_j(args)>_c = C[i, j]`` for all component
+        pairs. The covariance matrix must be square and symmetric.
         """
-        if not isinstance(noise, Noise) or not noise.vector:
-            raise TypeError("noise must be a vector Noise instance.")
+        if not isinstance(noise, NoiseField) or not noise.vector:
+            raise TypeError("noise must be a vector NoiseField instance.")
+
         if args is not None:
             if field_args:
-                raise TypeError("Pass field arguments positionally or with args=, not both.")
+                raise TypeError(
+                    "Pass field arguments positionally or with args=, not both."
+                )
             if not isinstance(args, (tuple, list)):
                 raise TypeError("args must be a tuple or list of field arguments.")
             field_args = tuple(args)
+
         if noise.function not in self.fields or self.fields[noise.function] is not noise:
-            raise ValueError("Register this Noise field with the engine first.")
+            raise ValueError("Register this NoiseField with the engine first.")
+
+        associated_noise = getattr(covariance, "noise", None)
+        if associated_noise is not None and associated_noise is not noise:
+            raise ValueError(
+                "The supplied NoiseCovariance is associated with a different "
+                "NoiseField."
+            )
 
         matrix = sp.Matrix(unwrap(covariance))
         if matrix.rows == 0 or matrix.rows != matrix.cols:
@@ -210,12 +225,14 @@ class WickEngine:
                         "must be symmetric."
                     )
 
-        # Validate and stage all entries before mutating engine state.
+        # Validate all entries before changing the engine's registrations.
         staged = []
         for i in range(matrix.rows):
             for j in range(i, matrix.cols):
-                first = noise.component(i, *field_args)
-                second = noise.component(j, *field_args)
+                # Calling component() without field arguments returns a
+                # callable handle; here we need the evaluated field values.
+                first = noise(i, *field_args)
+                second = noise(j, *field_args)
                 staged.append((
                     self._canonical_pair(first, second),
                     _scalar(matrix[i, j], "covariance matrix entry"),
@@ -231,29 +248,29 @@ class WickEngine:
         return self
 
     def add_covariance(self, noise, covariance, *field_args, args=None):
-        """Register a scalar variance or a vector covariance matrix.
+        """Register a scalar variance or vector covariance matrix.
 
-        For scalar noise, ``covariance`` is a scalar and the contraction is
-        registered for ``noise(*field_args)`` with itself. For vector noise,
-        ``covariance`` is a square component covariance matrix and is
-        delegated to :meth:`add_covariance_matrix`.
+        Scalar noise registers the self-contraction at ``noise(*field_args)``.
+        Vector noise delegates to :meth:`add_covariance_matrix`.
         """
-        if not isinstance(noise, Noise):
-            raise TypeError("noise must be a Noise instance.")
+        if not isinstance(noise, NoiseField):
+            raise TypeError("noise must be a NoiseField instance.")
+
         if args is not None:
             if field_args:
-                raise TypeError("Pass field arguments positionally or with args=, not both.")
+                raise TypeError(
+                    "Pass field arguments positionally or with args=, not both."
+                )
             if not isinstance(args, (tuple, list)):
                 raise TypeError("args must be a tuple or list of field arguments.")
             field_args = tuple(args)
 
         if noise.vector:
-            return self.add_covariance_matrix(
-                noise, covariance, *field_args
-            )
+            return self.add_covariance_matrix(noise, covariance, *field_args)
 
         if noise.function not in self.fields or self.fields[noise.function] is not noise:
-            raise ValueError("Register this Noise field with the engine first.")
+            raise ValueError("Register this NoiseField with the engine first.")
+
         if len(field_args) == 1 and isinstance(field_args[0], (tuple, list)):
             field_args = tuple(field_args[0])
 
@@ -261,7 +278,6 @@ class WickEngine:
         self.add_contraction(field, field, covariance)
         return self
 
-    # Alias for discoverability and compatibility with either naming style.
     register_covariance = add_covariance
 
     def contraction(self, field1, field2):
@@ -276,19 +292,27 @@ class WickEngine:
     def _extract_fields(self, term):
         """Extract multiplicative field occurrences from one expanded term.
 
-        Noise inside nonlinear functions, denominators, exponents, etc. is
-        rejected: ordinary Gaussian Wick pairing does not evaluate arbitrary
-        nonlinear functions of Gaussian variables.
+        Noise inside nonlinear functions, denominators, exponents, or noise
+        arguments is rejected: ordinary Gaussian Wick pairing only handles
+        polynomial products of field evaluations.
         """
+        unregistered = self._unregistered_noise_calls(term)
+        if unregistered:
+            names = ", ".join(sorted({str(atom.func) for atom in unregistered}))
+            raise ValueError(
+                f"Noise field(s) {names} occur in the expression but are not "
+                "registered with this WickEngine."
+            )
+
         fields = []
         prefactor_factors = []
 
         for base, power in term.as_powers_dict().items():
             if self._is_registered_field(base):
                 if any(
-                    self._is_registered_field(atom)
+                    self._registered_calls(argument)
+                    or self._unregistered_noise_calls(argument)
                     for argument in base.args
-                    for atom in argument.atoms(sp.Function)
                 ):
                     raise ValueError(
                         "Composite noise arguments are not supported; "
@@ -304,11 +328,11 @@ class WickEngine:
                 prefactor_factors.append(base ** power)
 
         prefactor = sp.Mul(*prefactor_factors)
-        if self._registered_calls(prefactor):
+        if self._registered_calls(prefactor) or self._unregistered_noise_calls(prefactor):
             raise ValueError(
-                "Registered noise fields must appear as multiplicative "
-                "factors with nonnegative integer powers. Nonlinear or "
-                "composite functions of noise are not supported."
+                "Noise fields must appear as multiplicative factors with "
+                "nonnegative integer powers. Nonlinear or composite functions "
+                "of noise are not supported."
             )
 
         return fields, prefactor
@@ -316,11 +340,11 @@ class WickEngine:
     def _mean_of(self, field_call):
         """Return the mean associated with one registered field occurrence."""
         noise = self.fields.get(field_call.func)
-        if not isinstance(noise, Noise) or noise.mean is None:
+        if not isinstance(noise, NoiseField) or noise.mean is None:
             return sp.Integer(0)
 
         if not noise.vector:
-            return noise.mean.expr
+            return _scalar(noise.mean, "noise mean")
 
         component = field_call.args[0]
         if not component.is_Integer:
@@ -330,7 +354,7 @@ class WickEngine:
             )
 
         index = int(component)
-        mean_vector = noise.mean.expr
+        mean_vector = unwrap(noise.mean)
         if not 0 <= index < mean_vector.rows:
             raise IndexError(
                 f"Mean component {index} is outside "
@@ -339,12 +363,7 @@ class WickEngine:
         return mean_vector[index, 0]
 
     def _wick_product(self, fields):
-        """Evaluate a Gaussian moment with memoized recursive pairings.
-
-        The recurrence includes a mean term, so it handles both centered and
-        non-centered Gaussian fields. Covariances registered by this engine
-        are centered covariances.
-        """
+        """Evaluate a Gaussian moment with memoized recursive pairings."""
         fields = tuple(sorted(tuple(fields), key=sp.default_sort_key))
         if not fields:
             return sp.Integer(1)
@@ -352,8 +371,7 @@ class WickEngine:
         if fields in self._cache:
             return self._cache[fields]
 
-        # A centered odd Gaussian moment vanishes without requiring any
-        # pairwise covariance lookups.
+        # A centered odd Gaussian moment vanishes without pairwise lookups.
         if len(fields) % 2 and all(self._mean_of(field) == 0 for field in fields):
             self._cache[fields] = sp.Integer(0)
             return sp.Integer(0)
@@ -361,7 +379,6 @@ class WickEngine:
         first = fields[0]
         remaining_all = fields[1:]
 
-        # Pair the first occurrence with every other occurrence.
         result = sp.Integer(0)
         if remaining_all:
             result += self._mean_of(first) * self._wick_product(remaining_all)
@@ -375,8 +392,6 @@ class WickEngine:
         else:
             result += self._mean_of(first)
 
-        # Keep intermediate expressions factored. Expanding at every
-        # recursive level can dominate the Wick contraction cost.
         self._cache[fields] = result
         return result
 
@@ -398,9 +413,9 @@ class WickEngine:
     def average(self, expression, expand=True):
         """Calculate the Gaussian expectation of a scalar/vector/matrix.
 
-        Scalar expressions return scalar SymPy expressions. TNT symbolic
-        wrappers preserve their wrapper type and name; raw matrices are
-        returned as ``SymbolicVector`` or ``SymbolicMatrix`` as appropriate.
+        TNT wrappers preserve their geometry, concrete class, name, and
+        variable/parameter metadata. Raw matrices are wrapped as vectors or
+        matrices according to their shape.
         """
         if not isinstance(expand, bool):
             raise TypeError("expand must be a boolean.")
@@ -415,16 +430,14 @@ class WickEngine:
             return _rewrap_matrix(original, averaged)
 
         result = self._average_scalar(raw, expand=expand)
+        if isinstance(original, (SymbolicScalar, SymbolicVector, SymbolicMatrix)):
+            return original._new(result)
         if isinstance(original, SymbolicExpression):
             return original._new(result)
         return result
 
     def pairings(self, fields):
-        """Return all perfect pairings of an even-length field sequence.
-
-        This utility explicitly enumerates pairings and is combinatorial;
-        :meth:`average` uses memoized recursion instead.
-        """
+        """Return all perfect pairings of an even-length field sequence."""
         fields = tuple(sp.sympify(unwrap(field)) for field in fields)
         if len(fields) % 2:
             return []
