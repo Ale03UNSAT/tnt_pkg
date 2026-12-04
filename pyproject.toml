@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tntlib"
-version = "0.4.1"
+version = "0.5.0"
 description = "Personal scientific toolkit for data analysis, smoothing, and plotting and symbolic computation"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -36,5 +36,5 @@ test = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-python_files = ["test_*.py"]
+python_files = ["tests_*.py"]
 python_functions = ["test_*"]

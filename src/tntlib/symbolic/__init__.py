@@ -1,56 +1,78 @@
-"""
-symbolic
-========
 
+"""
 Symbolic computation tools for scientific physics.
 
-Modules
--------
+Public modules
+--------------
 expressions
-    Symbolic expressions, matrices, sets and Lyapunov solvers.
-
-wick
-    Propagators and Wick's theorem for Gaussian averages.
+    Generic symbolic expressions, vectors, matrices and collections.
+propagator
+    Scalar, vector and matrix propagators and symmetry rewriting.
+noise
+    Scalar and vector-valued symbolic noise fields.
+wick_engine
+    Gaussian Wick-contraction engine.
+dynamical_matrix, noise_variance, correlation_matrix
+    Physics-specific symbolic matrix objects.
+lyapunov_solver
+    Symbolic solver for the continuous Lyapunov equation.
 """
-
-# ============================================================
-# Symbolic expressions
-# ============================================================
 
 from .expressions import (
     SymbolicObject,
     SymbolicExpression,
+    SymbolicVector,
     SymbolicMatrix,
     SymbolicSet,
     SeriesResult,
-    LyapunovSolver,
+    unwrap,
 )
 
-
-# ============================================================
-# Wick's theorem and propagators
-# ============================================================
-
-from .wick import (
-    SymbolicPropagator,
-    WickEngine,
+from .propagator import (
+    Propagator,
+    PropagatorSymmetry,
+    PropagatorSimplifier,
 )
 
+from .noise import Noise
+from .wick_engine import WickEngine
 
-# ============================================================
-# Public API
-# ============================================================
+from .dynamical_matrix import DynamicalMatrix
+from .noise_variance import NoiseVariance
+from .correlation_matrix import CorrelationMatrix
+
+from .lyapunov_solver import LyapunovSolver
+
+
+# Backward-compatible public alias.
+SymbolicPropagator = Propagator
+
 
 __all__ = [
-    # Expressions
+    # Generic symbolic infrastructure
     "SymbolicObject",
     "SymbolicExpression",
+    "SymbolicVector",
     "SymbolicMatrix",
     "SymbolicSet",
     "SeriesResult",
-    "LyapunovSolver",
+    "unwrap",
 
-    # Wick
+    # Propagators
+    "Propagator",
     "SymbolicPropagator",
+    "PropagatorSymmetry",
+    "PropagatorSimplifier",
+
+    # Noise and Wick engine
+    "Noise",
     "WickEngine",
+
+    # Physics-specific matrices
+    "DynamicalMatrix",
+    "NoiseVariance",
+    "CorrelationMatrix",
+
+    # Solvers
+    "LyapunovSolver",
 ]
