@@ -740,9 +740,18 @@ class _FieldBase:
         return self._new(result)
 
     def display(self, use_latex=False):
+        """Print the symbolic expression using its geometry-aware renderer."""
         if self.name:
             print(f"\n{self.name}\n{'=' * len(self.name)}")
-        print(sp.latex(self.expr) if use_latex else sp.pretty(self.expr, use_unicode=True))
+
+        renderer = getattr(self, "tolatex" if use_latex else "_pretty", None)
+        if callable(renderer):
+            rendered = renderer()
+        elif use_latex:
+            rendered = sp.latex(self.expr)
+        else:
+            rendered = sp.pretty(self.expr, use_unicode=True)
+        print(rendered)
         return self
 
     def tonumpy(self, variables=None, modules="numpy"):
@@ -1283,11 +1292,18 @@ class SymbolicSet:
         return self._new(result)
 
     def display(self, use_latex=False):
+        """Display each stored object with its scalar/vector/matrix geometry."""
         if self.name:
             print(f"\n{self.name}\n{'=' * len(self.name)}")
         for key, value in self.expressions.items():
-            expression = value.expr if hasattr(value, "expr") else value
-            print(f"\n{key}:\n{sp.latex(expression) if use_latex else sp.pretty(expression, use_unicode=True)}")
+            if hasattr(value, "tolatex") and hasattr(value, "_pretty"):
+                rendered = value.tolatex() if use_latex else value._pretty()
+            else:
+                expression = value.expr if hasattr(value, "expr") else value
+                rendered = sp.latex(expression) if use_latex else sp.pretty(
+                    expression, use_unicode=True
+                )
+            print(f"\n{key}:\n{rendered}")
         return self
 
     def tolatex(self):

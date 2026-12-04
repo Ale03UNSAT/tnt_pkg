@@ -307,7 +307,7 @@ class Propagator:
                 raise ValueError("A matrix propagator requires shape= or an expression.")
             self.shape = tuple(shape)
 
-        self.expression = None if expression is None else self._validate_expression(expression)
+        self.expr = None if expression is None else self._validate_expression(expression)
 
     @staticmethod
     def _infer_kind(expression):
@@ -369,11 +369,11 @@ class Propagator:
                 raise IndexError("A matrix component requires two indices.")
             index = tuple(self._validate_index(x, n) for x, n in zip(indices, self.shape))
         arguments = self._check_arguments(arguments)
-        if self.expression is None:
+        if self.expr is None:
             call = self._call_atom((index,) if isinstance(index, Integral) else index, arguments)
             return SymbolicScalar(call, name=f"{self.name} component",
                                   **_metadata(arguments, parameters=self.parameters))
-        value = self.expression[index, 0] if self.kind == "vector" else self.expression[index]
+        value = self.expr[index, 0] if self.kind == "vector" else self.expr[index]
         value = self._evaluate_explicit(value, arguments)
         return SymbolicScalar(value, name=f"{self.name} component",
                               **_metadata(arguments, parameters=self.parameters))
@@ -407,23 +407,23 @@ class Propagator:
         arguments = self._check_arguments(arguments)
         metadata = _metadata(arguments, parameters=self.parameters)
         if self.kind == "scalar":
-            if self.expression is None:
+            if self.expr is None:
                 return SymbolicScalar(self.function(*arguments), name=self.name, **metadata)
-            return SymbolicScalar(self._evaluate_explicit(self.expression, arguments),
+            return SymbolicScalar(self._evaluate_explicit(self.expr, arguments),
                                   name=self.name, **metadata)
         if self.kind == "vector":
-            if self.expression is None:
+            if self.expr is None:
                 values = [self.function(i, *arguments) for i in range(self.shape[0])]
             else:
-                values = [self._evaluate_explicit(self.expression[i, 0], arguments)
+                values = [self._evaluate_explicit(self.expr[i, 0], arguments)
                           for i in range(self.shape[0])]
             return SymbolicVector(values, name=self.name, **metadata)
-        if self.expression is None:
+        if self.expr is None:
             values = [[self.function(i, j, *arguments)
                        for j in range(self.shape[1])]
                       for i in range(self.shape[0])]
         else:
-            values = [[self._evaluate_explicit(self.expression[i, j], arguments)
+            values = [[self._evaluate_explicit(self.expr[i, j], arguments)
                        for j in range(self.shape[1])]
                       for i in range(self.shape[0])]
         return SymbolicMatrix(values, name=self.name, **metadata)
@@ -611,7 +611,7 @@ class Propagator:
         inferred = self._infer_kind(expression)
         if inferred != self.kind:
             raise TypeError("Expression geometry does not match propagator kind.")
-        self.expression = self._validate_expression(expression)
+        self.expr = self._validate_expression(expression)
         return self
 
     def display(self):

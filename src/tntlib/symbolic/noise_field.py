@@ -245,15 +245,30 @@ class NoiseField:
         return self
 
     def display(self):
+        """Print the noise-field definition and its associated statistics."""
+        from .expressions import _vector_pretty
+
         field_type = "vector" if self.vector else "scalar"
         print(f"Noise field: {self.name}")
         print(f"Type: {field_type}")
         if self.vector:
             dimension = self.dimension if self.dimension is not None else "unspecified"
             print(f"Dimension: {dimension}")
-        mean = self.mean.expr if self.mean is not None else "unspecified"
+
+        if self.mean is None:
+            mean = "unspecified"
+        elif isinstance(self.mean, SymbolicVector):
+            mean = _vector_pretty(self.mean.expr)
+        else:
+            mean = sp.pretty(self.mean.expr, use_unicode=True)
         print(f"Mean: {mean}")
-        covariance = self.covariance if self.covariance is not None else "unspecified"
+
+        if self.covariance is None:
+            covariance = "unspecified"
+        elif hasattr(self.covariance, "expr"):
+            covariance = sp.pretty(self.covariance.expr, use_unicode=True)
+        else:
+            covariance = sp.pretty(unwrap(self.covariance), use_unicode=True)
         print(f"Covariance: {covariance}")
         return self
 

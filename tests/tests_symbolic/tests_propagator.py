@@ -20,7 +20,8 @@ def test_default_propagator_is_scalar_with_unspecified_arguments():
     assert G.kind == "scalar"
     assert G.nargs is None
     assert G.shape is None
-    assert G.expression is None
+    assert G.expr is None
+    assert not hasattr(G, "expression")
 
 
 def test_legacy_geometry_selectors_are_supported():
@@ -307,7 +308,14 @@ def test_set_expression_replaces_expression_and_returns_self():
     x, y = sp.symbols("x y")
     G = Propagator("G", expression=x)
     assert G.set_expression(y) is G
-    assert G.expression == y
+    assert G.expr == y
+
+
+def test_propagator_uses_expr_as_its_expression_attribute():
+    x = sp.Symbol("x")
+    G = Propagator("G", expression=x)
+    assert G.expr == x
+    assert not hasattr(G, "expression")
 
 
 def test_set_expression_can_update_variable_order():

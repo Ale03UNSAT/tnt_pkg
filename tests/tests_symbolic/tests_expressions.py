@@ -282,9 +282,18 @@ def test_symbolic_set_numpy_latex_and_empty_collection(xyz):
     assert SymbolicSet({}).symbols == set()
 
 
-def test_display_methods_return_self(capsys, xyz):
-    x, _, _ = xyz
-    for obj in (SymbolicExpression(x), SymbolicVector([x]), SymbolicMatrix([[x]]),
-                SymbolicSet({"x": x})):
+def test_display_methods_return_self_and_respect_geometry(capsys, xyz):
+    x, y, _ = xyz
+
+    scalar = SymbolicScalar(x)
+    vector = SymbolicVector([x, y])
+    matrix = SymbolicMatrix([[x, y], [0, 1]])
+    collection = SymbolicSet({"x": x})
+
+    for obj in (SymbolicExpression(x), scalar, vector, matrix, collection):
         assert obj.display() is obj
-    assert capsys.readouterr().out
+
+    output = capsys.readouterr().out
+    assert "x" in output
+    assert "(x, y)ᵀ" in output
+    assert "⎡x  y⎤" in output
