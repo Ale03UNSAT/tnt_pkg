@@ -491,3 +491,216 @@ def test_clear_cache_and_display_contractions(capsys):
 def test_average_expand_flag_must_be_boolean():
     with pytest.raises(TypeError, match="expand"):
         WickEngine().average(1, expand=1)
+
+# General covariance rules for arbitrary field arguments
+
+def _vector_white_noise_covariance(xi, k, q, t, s, d):
+    """Build a symmetric white-noise covariance template."""
+    delta = 2 * sp.pi * d * sp.DiracDelta(k + q) * sp.DiracDelta(t - s)
+    return NoiseCovariance(
+        [[delta, 0], [0, delta]],
+        name="Q",
+        noise=xi,
+        variables=[k, q, t, s],
+        parameters=[d],
+    )
+
+
+def test_general_vector_covariance_rule_handles_arbitrary_arguments():
+    xi = NoiseField("xi", vector=True, dimension=2)
+    k, q, t, s, p1, p2, tau1, tau2, d = sp.symbols(
+        "k q t s p1 p2 tau1 tau2 d"
+    )
+    Q = _vector_white_noise_covariance(xi, k, q, t, s, d)
+    engine = WickEngine(noise=xi)
+    engine.set_covariance(Q, left_args=(k, t), right_args=(q, s))
+
+    expected = (
+        2 * sp.pi * d
+        * sp.DiracDelta(p1 + p2)
+        * sp.DiracDelta(tau1 - tau2)
+    )
+    result = engine.contraction(xi(0, p1, tau1), xi(0, p2, tau2))
+    assert sp.simplify(result - expected) == 0
+
+
+def test_general_vector_covariance_rule_is_independent_of_call_order():
+    xi = NoiseField("xi", vector=True, dimension=2)
+    k, q, t, s, p1, p2, tau1, tau2, d = sp.symbols(
+        "k q t s p1 p2 tau1 tau2 d"
+    )
+    Q = _vector_white_noise_covariance(xi, k, q, t, s, d)
+    engine = WickEngine(noise=xi)
+    engine.set_covariance(Q, left_args=(k, t), right_args=(q, s))
+
+    expected = (
+        2 * sp.pi * d
+        * sp.DiracDelta(p1 + p2)
+        * sp.DiracDelta(tau1 - tau2)
+    )
+    result = engine.contraction(xi(1, p2, tau2), xi(1, p1, tau1))
+    assert sp.simplify(result - expected) == 0
+
+
+def test_general_vector_covariance_rule_selects_component_matrix_entry():
+    xi = NoiseField("xi", vector=True, dimension=2)
+    k, q, t, s, p1, p2, tau1, tau2 = sp.symbols(
+        "k q t s p1 p2 tau1 tau2"
+    )
+    Q = NoiseCovariance(
+        [
+            [sp.Symbol("A") * sp.DiracDelta(k + q), sp.Symbol("B") * sp.DiracDelta(k + q)],
+            [sp.Symbol("B") * sp.DiracDelta(k + q), sp.Symbol("C") * sp.DiracDelta(k + q)],
+        ],
+        noise=xi,
+    )
+    engine = WickEngine(noise=xi)
+    engine.set_covariance(Q, left_args=(k, t), right_args=(q, s))
+
+    result = engine.contraction(xi(0, p1, tau1), xi(1, p2, tau2))
+    assert result == sp.Symbol("B") * sp.DiracDelta(p1 + p2)
+
+
+def test_general_covariance_rule_is_used_by_average():
+    xi = NoiseField("xi", vector=True, dimension=2)
+    k, q, t, s, p1, p2, tau1, tau2, d = sp.symbols(
+        "k q t s p1 p2 tau1 tau2 d"
+    )
+    Q = _vector_white_noise_covariance(xi, k, q, t, s, d)
+    engine = WickEngine(noise=xi)
+    engine.set_covariance(Q, left_args=(k, t), right_args=(q, s))
+
+    expected = (
+        2 * sp.pi * d
+        * sp.DiracDelta(p1 + p2)
+        * sp.DiracDelta(tau1 - tau2)
+    )
+    result = engine.average(xi(0, p1, tau1) * xi(0, p2, tau2))
+    assert sp.simplify(_expr(result) - expected) == 0
+
+
+def test_general_covariance_rule_handles_all_pairings_of_four_fields():
+    xi = NoiseField("xi", vector=True, dimension=2)
+    k, q, t, s, d = sp.symbols("k q t s d")
+    p = sp.symbols("p0:4")
+    tau = sp.symbols("tau0:4")
+    Q = _vector_white_noise_covariance(xi, k, q, t, s, d)
+    engine = WickEngine(noise=xi)
+    engine.set_covariance(Q, left_args=(k, t), right_args=(q, s))
+
+    fields = [xi(0, p[i], tau[i]) for i in range(4)]
+    result = _expr(engine.average(sp.prod(field.expr for field in fields)))
+
+    def covariance(i, j):
+        return (
+            2 * sp.pi * d
+            * sp.DiracDelta(p[i] + p[j])
+            * sp.DiracDelta(tau[i] - tau[j])
+        )
+
+    expected = (
+        covariance(0, 1) * covariance(2, 3)
+        + covariance(0, 2) * covariance(1, 3)
+        + covariance(0, 3) * covariance(1, 2)
+    )
+    assert sp.simplify(result - expected) == 0
+
+
+def test_explicit_contraction_overrides_general_covariance_rule():
+    xi = NoiseField("xi", vector=True, dimension=2)
+    k, q, t, s, p1, p2, tau1, tau2 = sp.symbols(
+        "k q t s p1 p2 tau1 tau2"
+    )
+    Q = NoiseCovariance(sp.eye(2) * sp.DiracDelta(k + q), noise=xi)
+    engine = WickEngine(noise=xi)
+    engine.set_covariance(Q, left_args=(k, t), right_args=(q, s))
+
+    first = xi(0, p1, tau1)
+    second = xi(0, p2, tau2)
+    engine.add_contraction(first, second, sp.Symbol("explicit"))
+    assert engine.contraction(first, second) == sp.Symbol("explicit")
+
+
+def test_set_covariance_infers_noise_from_noise_covariance():
+    xi = NoiseField("xi", vector=True, dimension=2)
+    k, q, t, s = sp.symbols("k q t s")
+    Q = NoiseCovariance(
+        sp.eye(2) * sp.DiracDelta(k + q) * sp.DiracDelta(t - s),
+        noise=xi,
+    )
+    engine = WickEngine(noise=xi)
+    assert engine.set_covariance(
+        Q, left_args=(k, t), right_args=(q, s)
+    ) is engine
+    assert xi.function in engine.covariance_rules
+
+
+def test_general_scalar_covariance_rule_handles_arbitrary_arguments():
+    xi = NoiseField("xi")
+    k, q, t, s, p1, p2, tau1, tau2, d = sp.symbols(
+        "k q t s p1 p2 tau1 tau2 d"
+    )
+    covariance = (
+        d * sp.DiracDelta(k + q) * sp.DiracDelta(t - s)
+    )
+    engine = WickEngine(noise=xi)
+    engine.set_covariance(
+        covariance,
+        noise=xi,
+        left_args=(k, t),
+        right_args=(q, s),
+    )
+
+    expected = d * sp.DiracDelta(p1 + p2) * sp.DiracDelta(tau1 - tau2)
+    assert sp.simplify(
+        engine.contraction(xi(p1, tau1), xi(p2, tau2)) - expected
+    ) == 0
+
+
+def test_general_covariance_rule_requires_registered_noise():
+    xi = NoiseField("xi", vector=True, dimension=2)
+    eta = NoiseField("eta", vector=True, dimension=2)
+    k, q, t, s = sp.symbols("k q t s")
+    Q = NoiseCovariance(sp.eye(2), noise=eta)
+    engine = WickEngine(noise=xi)
+
+    with pytest.raises(ValueError, match="Register this NoiseField"):
+        engine.set_covariance(Q, left_args=(k, t), right_args=(q, s))
+
+
+def test_general_covariance_rule_requires_distinct_formal_symbols():
+    xi = NoiseField("xi")
+    k, t = sp.symbols("k t")
+    engine = WickEngine(noise=xi)
+
+    with pytest.raises(ValueError, match="must be distinct"):
+        engine.set_covariance(1, noise=xi, left_args=(k,), right_args=(k,))
+
+
+def test_general_covariance_rule_requires_matching_argument_counts():
+    xi = NoiseField("xi")
+    k, q, t = sp.symbols("k q t")
+    engine = WickEngine(noise=xi)
+
+    with pytest.raises(ValueError, match="same number"):
+        engine.set_covariance(1, noise=xi, left_args=(k, t), right_args=(q,))
+
+
+def test_general_covariance_rule_rejects_non_symmetric_template():
+    xi = NoiseField("xi")
+    k, q = sp.symbols("k q")
+    engine = WickEngine(noise=xi)
+    engine.set_covariance(k, noise=xi, left_args=(k,), right_args=(q,))
+
+    with pytest.raises(ValueError, match="must be symmetric"):
+        engine.contraction(xi(1), xi(2))
+
+
+def test_setting_general_covariance_clears_moment_cache():
+    xi = NoiseField("xi")
+    k, q = sp.symbols("k q")
+    engine = WickEngine(noise=xi)
+    engine._cache[(sp.Integer(1),)] = sp.Integer(1)
+
+    engine.set_covariance(k + q, noise=xi, left_args=(k,), right_args=(q,))
+    assert engine._cache == {}

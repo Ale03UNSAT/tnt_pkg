@@ -67,8 +67,9 @@ class WickEngine:
         wick.add_covariance(xi, C, t)
 
     The matrix helper registers ``<xi_i(t) xi_j(t)>_c = C[i, j]``.
-    For unequal arguments on the two noise factors, register each component
-    pair with ``add_contraction``.
+    For arbitrary argument pairs, use ``set_covariance`` with formal
+    argument symbols. The covariance template is then evaluated automatically
+    for each pair of noise calls encountered by ``average``.
 
     ``NoiseField.mean`` supplies the Gaussian mean. If it is omitted, the
     engine treats the field as centered. Registered contractions are centered
@@ -78,6 +79,7 @@ class WickEngine:
     def __init__(self, field_name="Psi", noise=None):
         self.fields = {}
         self.contractions = {}
+        self.covariance_rules = {}
         self._cache = {}
 
         if noise is not None:
@@ -280,14 +282,192 @@ class WickEngine:
 
     register_covariance = add_covariance
 
-    def contraction(self, field1, field2):
-        """Return a previously registered centered covariance."""
-        key = self._canonical_pair(field1, field2)
-        if key not in self.contractions:
-            raise KeyError(
-                f"No contraction registered for {field1} and {field2}."
+    def set_covariance(
+        self,
+        covariance,
+        *,
+        noise=None,
+        left_args,
+        right_args,
+    ):
+        r"""Set a general covariance rule for arbitrary noise arguments.
+
+        Parameters
+        ----------
+        covariance : NoiseCovariance, SymPy matrix, or scalar expression
+            Covariance template. For vector noise, this must be a square
+            component matrix. For scalar noise, this must be a scalar.
+        noise : NoiseField, optional
+            Noise source. If omitted, it is inferred from ``covariance.noise``.
+        left_args, right_args : sequence of SymPy symbols
+            Formal argument symbols used by the covariance template, in the
+            same order as the arguments (excluding the component index) in
+            ``noise(...)`` calls.
+
+        Examples
+        --------
+        If ``Q[i, j]`` is written using formal symbols ``k, t, q, s``::
+
+            wick.set_covariance(
+                Q, left_args=(k, t), right_args=(q, s)
             )
-        return self.contractions[key]
+
+        then a contraction between ``xi(i, -k, t1)`` and
+        ``xi(j, q1, s1)`` is obtained by substituting
+        ``k -> -k``, ``t -> t1``, ``q -> q1``, and ``s -> s1``.
+
+        Explicit contractions registered with ``add_contraction`` take
+        precedence over this general rule.
+        """
+        if noise is None:
+            noise = getattr(covariance, "noise", None)
+
+        if not isinstance(noise, NoiseField):
+            raise TypeError(
+                "Specify a NoiseField, or associate the NoiseCovariance "
+                "with one before calling set_covariance()."
+            )
+        if noise.function not in self.fields or self.fields[noise.function] is not noise:
+            raise ValueError("Register this NoiseField with the engine first.")
+
+        associated_noise = getattr(covariance, "noise", None)
+        if associated_noise is not None and associated_noise is not noise:
+            raise ValueError(
+                "The supplied covariance is associated with a different NoiseField."
+            )
+
+        left_args = tuple(left_args)
+        right_args = tuple(right_args)
+        formal_args = left_args + right_args
+
+        if any(not isinstance(arg, sp.Symbol) for arg in formal_args):
+            raise TypeError(
+                "left_args and right_args must contain only SymPy symbols."
+            )
+        if len(set(formal_args)) != len(formal_args):
+            raise ValueError(
+                "Formal covariance argument symbols must be distinct."
+            )
+        if len(left_args) != len(right_args):
+            raise ValueError(
+                "left_args and right_args must have the same number of symbols."
+            )
+
+        raw_covariance = unwrap(covariance)
+        if noise.vector:
+            matrix = sp.Matrix(raw_covariance)
+            if matrix.rows == 0 or matrix.rows != matrix.cols:
+                raise ValueError(
+                    "A vector-noise covariance must be non-empty and square."
+                )
+            if noise.dimension is not None and matrix.rows != noise.dimension:
+                raise ValueError(
+                    "Covariance matrix dimension does not match the noise field."
+                )
+            if noise.mean is not None and noise.mean.size != matrix.rows:
+                raise ValueError(
+                    "The noise mean dimension does not match the covariance matrix."
+                )
+            template = matrix.applyfunc(
+                lambda entry: _scalar(entry, "covariance matrix entry")
+            )
+        else:
+            template = _scalar(raw_covariance, "noise covariance")
+
+        self.covariance_rules[noise.function] = {
+            "noise": noise,
+            "template": template,
+            "left_args": left_args,
+            "right_args": right_args,
+        }
+        self._cache.clear()
+        return self
+
+    def _general_contraction(self, field1, field2):
+        """Resolve a contraction from a general covariance template.
+
+        The covariance of classical fields must be invariant under exchanging
+        the two complete field evaluations. This check also makes resolution
+        independent of the canonical ordering used for memoization.
+        """
+        if field1.func is not field2.func:
+            return None
+
+        rule = self.covariance_rules.get(field1.func)
+        if rule is None:
+            return None
+
+        noise = rule["noise"]
+        template = rule["template"]
+        left_args = rule["left_args"]
+        right_args = rule["right_args"]
+
+        if noise.vector:
+            if len(field1.args) != len(left_args) + 1:
+                return None
+            if len(field2.args) != len(right_args) + 1:
+                return None
+
+            component1, *args1 = field1.args
+            component2, *args2 = field2.args
+            if not component1.is_Integer or not component2.is_Integer:
+                raise ValueError(
+                    "A general vector-noise covariance requires concrete "
+                    "integer component indices."
+                )
+            i, j = int(component1), int(component2)
+            if not (0 <= i < template.rows and 0 <= j < template.cols):
+                raise IndexError("Noise component index is outside the covariance matrix.")
+            entry = template[i, j]
+            reverse_entry = template[j, i]
+        else:
+            if len(field1.args) != len(left_args):
+                return None
+            if len(field2.args) != len(right_args):
+                return None
+            args1 = list(field1.args)
+            args2 = list(field2.args)
+            entry = template
+            reverse_entry = template
+
+        direct_subs = dict(zip(left_args, args1))
+        direct_subs.update(zip(right_args, args2))
+        direct = entry.xreplace(direct_subs)
+
+        reverse_subs = dict(zip(left_args, args2))
+        reverse_subs.update(zip(right_args, args1))
+        reverse = reverse_entry.xreplace(reverse_subs)
+
+        if sp.simplify(direct - reverse) != 0:
+            raise ValueError(
+                "The general covariance rule must be symmetric under "
+                "exchanging its two noise-field arguments."
+            )
+        return direct
+
+    def contraction(self, field1, field2):
+        """Return a registered or generally defined centered covariance."""
+        field1 = sp.sympify(unwrap(field1))
+        field2 = sp.sympify(unwrap(field2))
+        key = self._canonical_pair(field1, field2)
+
+        # Explicit registrations override a general covariance rule.
+        if key in self.contractions:
+            return self.contractions[key]
+
+        result = self._general_contraction(field1, field2)
+        if result is not None:
+            return result
+
+        # The canonical pair may have reversed the order of the calls.
+        # Try the opposite orientation as well.
+        result = self._general_contraction(field2, field1)
+        if result is not None:
+            return result
+
+        raise KeyError(
+            f"No contraction registered for {field1} and {field2}."
+        )
 
     def _extract_fields(self, term):
         """Extract multiplicative field occurrences from one expanded term.

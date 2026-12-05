@@ -964,27 +964,44 @@ class SymbolicVector(_FieldBase):
         other_expr = _as_column_vector(other)
         if other_expr.shape != self.shape:
             raise ValueError("Vector dimensions do not match.")
-        return _wrap_scalar_entry((self.expr.T * other_expr)[0], name="Dot product",
-                                  variables=self.variables)
+        metadata = self._metadata_kwargs(
+            other=other if isinstance(other, (_FieldBase, SymbolicExpression)) else None
+        )
+        return _wrap_scalar_entry(
+            (self.expr.T * other_expr)[0], name="Dot product", **metadata
+        )
 
     def inner(self, other):
         other_expr = _as_column_vector(other)
         if other_expr.shape != self.shape:
             raise ValueError("Vector dimensions do not match.")
-        return _wrap_scalar_entry((self.expr.conjugate().T * other_expr)[0],
-                                  name="Inner product", variables=self.variables)
+        metadata = self._metadata_kwargs(
+            other=other if isinstance(other, (_FieldBase, SymbolicExpression)) else None
+        )
+        return _wrap_scalar_entry(
+            (self.expr.conjugate().T * other_expr)[0],
+            name="Inner product", **metadata
+        )
 
     def outer(self, other):
         other_expr = _as_column_vector(other)
-        return SymbolicMatrix(self.expr * other_expr.T, name="Outer product",
-                              variables=self.variables)
+        metadata = self._metadata_kwargs(
+            other=other if isinstance(other, (_FieldBase, SymbolicExpression)) else None
+        )
+        return SymbolicMatrix(
+            self.expr * other_expr.T, name="Outer product", **metadata
+        )
 
     def cross(self, other):
         other_expr = _as_column_vector(other)
         if self.size != 3 or other_expr.rows != 3:
             raise ValueError("The cross product is defined only for two 3-dimensional vectors.")
-        return SymbolicVector(self.expr.cross(other_expr), name="Cross product",
-                              variables=self.variables)
+        metadata = self._metadata_kwargs(
+            other=other if isinstance(other, (_FieldBase, SymbolicExpression)) else None
+        )
+        return SymbolicVector(
+            self.expr.cross(other_expr), name="Cross product", **metadata
+        )
 
     def norm(self): return _wrap_scalar_entry(sp.sqrt(self.inner(self).expr), name="Norm",
                                               variables=self.variables, parameters=self.parameters)
