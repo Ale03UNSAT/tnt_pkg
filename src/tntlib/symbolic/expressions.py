@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import numpy as np
 import sympy as sp
+import re
+from pathlib import Path
 
 def unwrap(value):
     # Return the underlying SymPy object for TNT wrappers.
@@ -276,9 +278,62 @@ def _wrap_matrix_result(expression, name=None, variables=None, parameters=None):
 
 
 def _vector_latex(vector):
-    """Render a column vector as a row followed by a transpose marker."""
-    entries = r",\; ".join(sp.latex(vector[i, 0]) for i in range(vector.rows))
-    return rf"\left({entries}\right)^{{T}}"
+    """Render a column vector using a parenthesized matrix environment."""
+    return sp.latex(vector, mat_str="pmatrix", mat_delim=None)
+
+
+def _latex_document(math_expression):
+    """Wrap a LaTeX math expression in a minimal compilable document."""
+    return "\n".join((
+        r"\documentclass{article}",
+        r"\usepackage{amsmath}",
+        r"\begin{document}",
+        r"\[",
+        math_expression,
+        r"\]",
+        r"\end{document}",
+        "",
+    ))
+
+
+def _latex_filename(obj):
+    """Build a filesystem-safe .tex filename from an object's name."""
+    name = getattr(obj, "name", None) or obj.__class__.__name__
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name)).strip("._")
+    return (safe_name or obj.__class__.__name__) + ".tex"
+
+
+def _latex_math(obj):
+    """Return the math fragment, respecting the object's symbolic geometry."""
+    if isinstance(obj, SymbolicExpression):
+        return obj.tolatex()
+    if isinstance(obj.expr, sp.MatrixBase):
+        if getattr(obj, "_geometry", None) == "vector":
+            return _vector_latex(obj.expr)
+        return sp.latex(obj.expr, mat_str="pmatrix", mat_delim=None)
+    return sp.latex(obj.expr)
+
+
+def _render_latex(obj, save=False, document=False):
+    """Display LaTeX, optionally save it, and return the generated source."""
+    expression = _latex_math(obj)
+    output = _latex_document(expression) if document else expression
+
+    if save:
+        filename = _latex_filename(obj)
+        Path(filename).write_text(output, encoding="utf-8")
+        print(f"LaTeX saved to {filename}")
+
+    if document:
+        print(output)
+    else:
+        try:
+            from IPython.display import Latex, display
+            display(Latex(expression))
+        except ImportError:
+            print(expression)
+
+    return output
 
 
 def _vector_pretty(vector):
@@ -496,6 +551,24 @@ class SymbolicExpression:
             if terms is not None:
                 return _join_ordered_terms(terms, sp.latex)
         return sp.latex(self.expr)
+
+    def latex(self, save=False, document=False):
+        """Display LaTeX; optionally save a .tex fragment or full document.
+
+        Parameters
+        ----------
+        save : bool, default=False
+            Save the generated LaTeX in the current working directory. The
+            filename is based on ``self.name``.
+        document : bool, default=False
+            Wrap the expression in a minimal compilable LaTeX document.
+
+        Returns
+        -------
+        str
+            The LaTeX source that was displayed (and optionally saved).
+        """
+        return _render_latex(self, save=save, document=document)
 
     def tonumpy(self, variables=None, modules="numpy"):
         if variables is None:
@@ -780,6 +853,15 @@ class _FieldBase:
             rendered = sp.pretty(self.expr, use_unicode=True)
         print(rendered)
         return self
+
+    def latex(self, save=False, document=False):
+        """Display LaTeX; optionally save a .tex fragment or full document.
+
+        Vectors and matrices are rendered with a ``pmatrix`` environment.
+        The returned string is the LaTeX source that was displayed and, when
+        requested, written to disk.
+        """
+        return _render_latex(self, save=save, document=document)
 
     def tonumpy(self, variables=None, modules="numpy"):
         if variables is None:
@@ -1190,7 +1272,7 @@ class SymbolicMatrix(_FieldBase):
                            name="Diagonal", variables=self.variables,
                            parameters=self.parameters)
     def _pretty(self): return sp.pretty(self.expr, use_unicode=True)
-    def tolatex(self): return sp.latex(self.expr)
+    def tolatex(self): return sp.latex(self.expr, mat_str="pmatrix", mat_delim=None)
 
 
 class SymbolicSet:
