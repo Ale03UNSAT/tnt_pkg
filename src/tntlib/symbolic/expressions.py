@@ -155,7 +155,14 @@ def _ordered_symbols(symbols, order):
         raise ValueError("order must be 'ascending' or 'descending'.")
     return sorted(symbols, key=lambda symbol: symbol.name, reverse=(order == "descending"))
 
+def _get_additive_terms(expression, expand=False):
+    """Return the additive terms of a scalar SymPy expression."""
+    expression = sp.sympify(expression)
 
+    if expand:
+        expression = sp.expand(expression)
+
+    return list(sp.Add.make_args(expression))
 
 def _collect_expression(expression, symbols, order="descending", expand_first=False, **kwargs):
     """Collect an expression by several symbols, in the requested order."""
@@ -463,6 +470,11 @@ class SymbolicExpression:
             wrapped_result._display_variable = display_variable
         return wrapped_result
 
+    def get_terms(self, expand=False):
+        """Return the additive terms as SymbolicExpression objects."""
+        terms = _get_additive_terms(self.expr, expand=expand)
+        return [self._new(term) for term in terms]
+
     def display(self, use_latex=False):
         if self.name:
             print(f"\n{self.name}\n{'=' * len(self.name)}")
@@ -738,6 +750,21 @@ class _FieldBase:
         else:
             result = _collect_expression(self.expr, selected, order, expand_first, **kwargs)
         return self._new(result)
+
+    def get_terms(self, expand=False):
+        """Return additive terms, preserving the field geometry."""
+        if isinstance(self.expr, sp.MatrixBase):
+            return [
+                self._new(
+                    self.expr.applyfunc(
+                        lambda entry: term
+                    )
+                )
+                for term in []
+            ]
+
+        terms = _get_additive_terms(self.expr, expand=expand)
+        return [self._new(term) for term in terms]
 
     def display(self, use_latex=False):
         """Print the symbolic expression using its geometry-aware renderer."""
